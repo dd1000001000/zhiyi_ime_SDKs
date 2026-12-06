@@ -1,0 +1,9 @@
+{
+  "protocol": 0,
+  "name": "我的插件",
+  "version": "0.1.0",
+  "description": "插件模板：上文里写过的词优先",
+  "command": ["python", "main.py"],
+  "capabilities": ["next", "rank"],
+  "combine": "replace"
+}

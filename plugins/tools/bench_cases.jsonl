@@ -1,0 +1,50 @@
+{"method":"rank","input":"gongshi","pinyin":"gong'shi","context":"这道数学题要套用","candidates":["公司","公式","公示","攻势"],"answer":"公式"}
+{"method":"rank","input":"gongshi","pinyin":"gong'shi","context":"他刚跳槽到一家新","candidates":["公司","公式","公示","攻势"],"answer":"公司"}
+{"method":"rank","input":"gongshi","pinyin":"gong'shi","context":"拟录用名单正在网上","candidates":["公司","公式","公示","攻势"],"answer":"公示"}
+{"method":"rank","input":"shiyan","pinyin":"shi'yan","context":"下午要去实验室做","candidates":["实验","试验","食盐","誓言"],"answer":"实验"}
+{"method":"rank","input":"shiyan","pinyin":"shi'yan","context":"炒菜的时候少放点","candidates":["实验","试验","食盐","誓言"],"answer":"食盐"}
+{"method":"rank","input":"shiyan","pinyin":"shi'yan","context":"他一直记得当年许下的","candidates":["实验","试验","食盐","誓言"],"answer":"誓言"}
+{"method":"rank","input":"yiyi","pinyin":"yi'yi","context":"忙了半天也没什么","candidates":["意义","异议","一一","意译"],"answer":"意义"}
+{"method":"rank","input":"yiyi","pinyin":"yi'yi","context":"对这个结果你有没有","candidates":["意义","异议","一一","意译"],"answer":"异议"}
+{"method":"rank","input":"jiqi","pinyin":"ji'qi","context":"车间里新装了一台","candidates":["机器","极其","激起","及其"],"answer":"机器"}
+{"method":"rank","input":"jiqi","pinyin":"ji'qi","context":"这次考试的难度","candidates":["机器","极其","激起","及其"],"answer":"极其"}
+{"method":"rank","input":"fanying","pinyin":"fan'ying","context":"他开车时间长了，","candidates":["反应","反映","翻印"],"answer":"反应"}
+{"method":"rank","input":"fanying","pinyin":"fan'ying","context":"这个问题我要向上级","candidates":["反应","反映","翻印"],"answer":"反映"}
+{"method":"rank","input":"quanli","pinyin":"quan'li","context":"投票是每个公民的","candidates":["权利","权力","全力"],"answer":"权利"}
+{"method":"rank","input":"quanli","pinyin":"quan'li","context":"比赛的时候大家都拼尽","candidates":["权利","权力","全力"],"answer":"全力"}
+{"method":"rank","input":"zhidao","pinyin":"zhi'dao","context":"论文还需要请老师","candidates":["知道","指导","直到","制导"],"answer":"指导"}
+{"method":"rank","input":"zhidao","pinyin":"zhi'dao","context":"我们一直聊","candidates":["知道","指导","直到","制导"],"answer":"直到"}
+{"method":"rank","input":"zhidao","pinyin":"zhi'dao","context":"这件事我早就","candidates":["知道","指导","直到","制导"],"answer":"知道"}
+{"method":"rank","input":"xingshi","pinyin":"xing'shi","context":"车辆在高速公路上","candidates":["形式","形势","行驶","姓氏"],"answer":"行驶"}
+{"method":"rank","input":"xingshi","pinyin":"xing'shi","context":"分析一下当前的经济","candidates":["形式","形势","行驶","姓氏"],"answer":"形势"}
+{"method":"rank","input":"xingshi","pinyin":"xing'shi","context":"名单按各位的","candidates":["形式","形势","行驶","姓氏"],"answer":"姓氏"}
+{"method":"rank","input":"baoxiao","pinyin":"bao'xiao","context":"出差的车票记得拿去","candidates":["爆笑","报销","包销"],"answer":"报销"}
+{"method":"rank","input":"jiazhi","pinyin":"jia'zhi","context":"这批旧书很有收藏","candidates":["价值","假肢","加之"],"answer":"价值"}
+{"method":"rank","input":"jijin","pinyin":"ji'jin","context":"他把一部分存款买了","candidates":["寂静","基金","激进","几斤"],"answer":"基金"}
+{"method":"rank","input":"jijin","pinyin":"ji'jin","context":"深夜的校园一片","candidates":["寂静","基金","激进","几斤"],"answer":"寂静"}
+{"method":"rank","input":"shouji","pinyin":"shou'ji","context":"出门前别忘了带","candidates":["手机","收集","首级"],"answer":"手机"}
+{"method":"rank","input":"shouji","pinyin":"shou'ji","context":"他喜欢到处","candidates":["手机","收集","首级"],"answer":"收集"}
+{"method":"rank","input":"yanjing","pinyin":"yan'jing","context":"看书看久了要让","candidates":["眼睛","眼镜","严禁"],"answer":"眼睛"}
+{"method":"rank","input":"yanjing","pinyin":"yan'jing","context":"他摘下鼻梁上的","candidates":["眼睛","眼镜","严禁"],"answer":"眼镜"}
+{"method":"rank","input":"zaijian","pinyin":"zai'jian","context":"拆掉的厂房打算原地","candidates":["再见","在建","再建"],"answer":"再建"}
+{"method":"rank","input":"beizi","pinyin":"bei'zi","context":"天冷了，睡觉要盖好","candidates":["杯子","被子","辈子"],"answer":"被子"}
+{"method":"rank","input":"beizi","pinyin":"bei'zi","context":"桌上放着一个玻璃","candidates":["杯子","被子","辈子"],"answer":"杯子"}
+{"method":"rank","input":"qingchu","pinyin":"qing'chu","context":"下班前把缓存","candidates":["清楚","清除"],"answer":"清除"}
+{"method":"rank","input":"qingchu","pinyin":"qing'chu","context":"黑板上的字看不","candidates":["清楚","清除"],"answer":"清楚"}
+{"method":"rank","input":"jieshou","pinyin":"jie'shou","context":"这份工作下周由小李","candidates":["接受","接手","介绍"],"answer":"接手"}
+{"method":"next","lang":"zh","context":"今天天气","answers":["很好","不错","好","很","真"]}
+{"method":"next","lang":"zh","context":"非常感谢您的","answers":["支持","帮助","回复","关注","理解","来信"]}
+{"method":"next","lang":"zh","context":"周末我们一起去","answers":["吃饭","看","公园","爬山","玩","逛街"]}
+{"method":"next","lang":"zh","context":"这道题要用公","answers":["式"]}
+{"method":"next","lang":"zh","context":"不好意思，我刚才没有","answers":["看到","注意","听到","听清","看见","接到"]}
+{"method":"next","lang":"zh","context":"会议改到明天下午","answers":["两点","三点","四点","开","举行"]}
+{"method":"next","lang":"zh","context":"祝你生日","answers":["快乐"]}
+{"method":"next","lang":"zh","context":"请问洗手间在","answers":["哪里","哪儿","哪","什么"]}
+{"method":"next","lang":"zh","context":"开车回去的路上注意","answers":["安全"]}
+{"method":"next","lang":"zh","context":"这个问题我们还需要进一步","answers":["讨论","研究","了解","分析","确认"]}
+{"method":"next","lang":"en","context":"Thank you for ","answers":["your","the","sharing","being"]}
+{"method":"next","lang":"en","context":"I am looking forward to ","answers":["hearing","seeing","the","your","meeting"]}
+{"method":"next","lang":"en","context":"Please let me ","answers":["know"]}
+{"method":"next","lang":"en","context":"See you next ","answers":["week","time","month","year","Monday","Friday"]}
+{"method":"next","lang":"en","context":"Could you send me the ","answers":["file","link","report","details","document","latest"]}
+{"method":"next","lang":"en","context":"Have a nice ","answers":["day","weekend","trip","evening","holiday"]}
