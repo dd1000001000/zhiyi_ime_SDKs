@@ -25,6 +25,7 @@ import queue
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -44,6 +45,7 @@ CALL_TIMEOUT = 60.0
 STOP_GRACE = 2.0
 MOST_SHOWN_COMMAND = 2000    # command and environment the consent dialog can show whole
 METHOD_NOT_FOUND = -32601
+NAME_SURROGATE_TAG = 0x20000000   # IsReparseTagNameSurrogate: a junction, symbolic link or mount point
 # 联想, 选词, 组句, 翻译 (glosses in learning mode), 语音 (speech recognition, mode "final" or "stream")
 CAPABILITIES = ("next", "rank", "compose", "translate", "voice")
 CAPABILITIES_ERROR = ('"capabilities" must list "next", "rank", "compose", "translate" and/or "voice" '
@@ -1540,8 +1542,19 @@ def show_log(plugin, wanted):
 
 
 def is_link(path):
-    """A symbolic link or a junction: the host refuses a plugin folder that holds one."""
-    return os.path.islink(path) or bool(getattr(os.path, "isjunction", lambda _: False)(path))
+    """A symbolic link or a junction: the host refuses a plugin folder that holds one. On Windows,
+    as the host: any reparse point whose tag is a name surrogate (a junction, a symbolic link, a
+    mount point); os.path.isjunction only exists from Python 3.12, so read lstat's tag instead."""
+    if os.path.islink(path):
+        return True
+    if os.name != "nt":
+        return False
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    reparse = getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    return bool(reparse and getattr(info, "st_reparse_tag", 0) & NAME_SURROGATE_TAG)
 
 
 def folder_files(folder):
