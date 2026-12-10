@@ -165,7 +165,7 @@
       ]
     },
     "nextWord": {
-      "description": "A next word. p is its probability, 0 to 1; leave it out when unknown (a word without p is not filtered by the user's minimum probability, 0.01 by default).",
+      "description": "A next word. p is its probability, 0 to 1; leave it out when unknown (a word without p is not filtered by the user's minimum probability, 0.001 by default).",
       "type": "object",
       "required": [
         "text"

@@ -7,6 +7,7 @@
 
 Both RUN the plugin's program, with your account's rights: only check code you trust. Nothing in
 Zhiyi's settings or folders is read or changed. Standard library only, Python 3.8 or newer.
+On macOS (that version of Zhiyi is not released) type python3; "command_macos" replaces "command" there.
 
 Zhiyi's consent covers every file in the plugin's folder: "check" fails when the plugin changed
 anything there while it ran (it would need consent again). The plugin gets a temporary data folder
@@ -15,6 +16,7 @@ anything there while it ran (it would need consent again). The plugin gets a tem
 Exit status: 0 fine (warnings allowed), 1 warnings with --strict, 2 errors.
 """
 import argparse
+import atexit
 import base64
 import json
 import math
@@ -22,6 +24,7 @@ import os
 import queue
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -35,7 +38,7 @@ MAX_NESTING = 64
 MAX_WORD_UNITS = 32          # UTF-16
 MAX_SENTENCES = 16           # the host reads this many of a compose answer's "sentences"
 MAX_SENTENCE_CHARS = 64      # a written sentence is 1..64 characters
-MIN_PROBABILITY = 0.01       # laya.next_min_probability's default
+MIN_PROBABILITY = 0.001      # laya.next_min_probability's default
 START_TIMEOUT = 120.0
 CALL_TIMEOUT = 60.0
 STOP_GRACE = 2.0
@@ -131,6 +134,20 @@ def _text_member(data, name, limit, required, default=""):
     return value
 
 
+def _command_member(data, key):
+    command = data.get(key)
+    if not isinstance(command, list) or not command or len(command) > 64:
+        raise ManifestError('"%s" must be a list of strings' % key)
+    for part in command:
+        if not isinstance(part, str):
+            raise ManifestError('"%s" must be a list of strings' % key)
+        if _utf8_length(part) > 4096 or "\0" in part:
+            raise ManifestError('a part of "%s" is too long' % key)
+    if not command[0]:
+        raise ManifestError('"%s" names no program' % key)
+    return command
+
+
 def load_manifest(folder):
     """The manifest of the plugin in `folder` (its name is the id); ManifestError if invalid."""
     folder = os.path.abspath(folder)
@@ -167,16 +184,10 @@ def load_manifest(folder):
     manifest["version"] = _text_member(data, "version", 64, True)
     _text_member(data, "description", 2048, False)
 
-    command = data.get("command")
-    if not isinstance(command, list) or not command or len(command) > 64:
-        raise ManifestError('"command" must be a list of strings')
-    for part in command:
-        if not isinstance(part, str):
-            raise ManifestError('"command" must be a list of strings')
-        if _utf8_length(part) > 4096 or "\0" in part:
-            raise ManifestError('a part of "command" is too long')
-    if not command[0]:
-        raise ManifestError('"command" names no program')
+    command = _command_member(data, "command")
+    # macOS only: replaces "command" there; Windows ignores the key.
+    if sys.platform == "darwin" and "command_macos" in data:
+        command = _command_member(data, "command_macos")
     manifest["command"] = command
 
     capabilities = data.get("capabilities")
@@ -297,8 +308,32 @@ def _is_file(path):
     return os.path.lexists(path) and not os.path.isdir(path)
 
 
+def _resolve_posix(manifest):
+    """macOS / Linux: an absolute path, a path from the plugin's folder, or a name on PATH. No shell,
+    and no script started through its "#!" line: name the interpreter. The Mac version of Zhiyi is
+    not released, so its search folders may differ from this PATH."""
+    first = manifest["command"][0]
+    if os.path.isabs(first):
+        candidates = [first]
+    elif "/" in first:
+        candidates = [os.path.join(manifest["folder"], first)]
+    else:
+        candidates = [os.path.join(entry, first)
+                      for entry in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(entry)]
+    for found in candidates:
+        if os.path.isfile(found) and os.access(found, os.X_OK):
+            with open(found, "rb") as file:
+                if file.read(2) == b"#!":
+                    raise ManifestError("scripts cannot be started directly: name the interpreter (%s "
+                                        "starts with #!)" % found)
+            return os.path.abspath(found)
+    raise ManifestError("program not found: " + first)
+
+
 def resolve_command(manifest):
     """The program command[0] names, found as Settings finds it when the user confirms."""
+    if os.name != "nt":
+        return _resolve_posix(manifest)
     first = manifest["command"][0]
     extension = os.path.splitext(first)[1].lower()
     if extension in (".bat", ".cmd", ".ps1"):
@@ -396,7 +431,7 @@ def check_manifest(folder, program_override, report):
     if manifest["generate"] and "compose" not in manifest["capabilities"]:
         report.warn('"generate" only matters for "compose", which is not in "capabilities"')
     known = {"protocol", "name", "version", "description", "command", "capabilities", "combine",
-             "generate", "env", "$schema", "voice", "translate"}
+             "generate", "env", "$schema", "voice", "translate", "command_macos"}
     for key in manifest["data"]:
         if key not in known:
             report.warn('plugin.json: "%s" is not a key the host knows (ignored)' % key)
@@ -424,9 +459,17 @@ def check_manifest(folder, program_override, report):
 # --- the process, as server/src/plugin_process.cc runs it ------------------------------------
 
 def _kill_on_close_job(process):
-    """A job that ends the plugin and what it started when closed (Windows)."""
+    """Ends the plugin and what it started when called: a job (Windows), else its process group,
+    which is also ended when this tool exits some other way (Ctrl-C, SIGTERM, SIGHUP)."""
     if os.name != "nt":
-        return None
+        def end_group():
+            atexit.unregister(end_group)
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except OSError:
+                pass  # nothing of the group is left
+        atexit.register(end_group)
+        return end_group
     import ctypes
     from ctypes import wintypes
 
@@ -526,21 +569,27 @@ class PluginProcess:
     def __init__(self, manifest, program):
         # Where it may write, as the host's <local data>\zhiyi\plugin-data\<id>; never its own folder.
         self.data_dir = tempfile.mkdtemp(prefix="zhiyi-plugin-data-")
-        env = {name.upper(): value for name, value in os.environ.items()}
+        # Names are one name in any case on Windows only.
+        env_name = str.upper if os.name == "nt" else str
+        env = {env_name(name): value for name, value in os.environ.items()}
         # As the host with a data folder: Python's bytecode cache goes there (written at the first start),
         # never into the plugin's folder; no PYTHONDONTWRITEBYTECODE (with the prefix set, Python would
         # then compile every module, the standard library's too, at every start).
         env.update({"PYTHONUTF8": "1", "PYTHONUNBUFFERED": "1",
                     "PYTHONPYCACHEPREFIX": os.path.join(self.data_dir, "pycache")})
         for name, value in manifest["env"].items():
-            env[name.upper()] = value
+            env[env_name(name)] = value
         flags = 0
         if os.name == "nt":
             flags = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS
+        # Windows takes one quoted line; elsewhere each part is an argument of its own, and the
+        # plugin gets its own process group so that what it starts can be ended with it.
+        arguments = (command_line(program, manifest["command"]) if os.name == "nt"
+                     else [program] + manifest["command"][1:])
         self.process = subprocess.Popen(
-            command_line(program, manifest["command"]), executable=program, cwd=manifest["folder"],
+            arguments, executable=program, cwd=manifest["folder"],
             env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            bufsize=0, creationflags=flags)
+            bufsize=0, creationflags=flags, start_new_session=os.name != "nt")
         self.close_job = _kill_on_close_job(self.process)
         self.replies = queue.Queue()
         self.junk = []         # output lines that are not messages
@@ -1506,6 +1555,9 @@ def folder_files(folder):
         folders[:] = [name for name in folders
                       if name != "__pycache__" and not is_link(os.path.join(top, name))]
         for name in names:
+            # Finder's own files are not part of the package on macOS (they are on Windows).
+            if sys.platform == "darwin" and (name == ".DS_Store" or name.startswith("._")):
+                continue
             path = os.path.join(top, name)
             relative = os.path.relpath(path, folder).replace(os.sep, "/")
             if is_link(path):
@@ -1743,6 +1795,12 @@ def bench(args):
     return report.status(False)
 
 
+def _exit_on_signal(signum, frame):
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, signal.SIG_IGN)  # the way out is not interrupted again
+    sys.exit(128 + signum)
+
+
 def context_number(text):
     value = int(text)
     if not 0 <= value <= MAX_CONTEXT_CHARS:
@@ -1764,7 +1822,7 @@ def main(argv=None):
                        ("bench", "latency and top-1 on a small test file")):
         sub = commands.add_parser(name, help=text, description=text)
         sub.add_argument("plugin", help="the plugin's folder (its name is the id)")
-        sub.add_argument("--program", help="run this .exe instead of the one command[0] names")
+        sub.add_argument("--program", help="run this program instead of the one command[0] names")
         for role, title in (("rank", "word choice"), ("compose", "composition"), ("next", "next words"),
                             ("translate", "translation")):
             sub.add_argument("--context-" + role, type=context_number, default=CONTEXT_DEFAULTS[role],
@@ -1793,4 +1851,9 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    if os.name != "nt":
+        # The plugin has its own process group: exit normally on these, so that atexit ends it.
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            if signal.getsignal(number) == signal.SIG_DFL:  # nohup's "ignore" stays
+                signal.signal(number, _exit_on_signal)
     sys.exit(main())

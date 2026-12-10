@@ -294,7 +294,7 @@ class Plugin:
         """Words that may come after request.context, best first.
 
         Each is a Word("text", p) or {"text": ..., "p": ...}, p the probability 0..1 or left out
-        when unknown (the host drops words with a p under the user's minimum, 0.01 by default; a
+        when unknown (the host drops words with a p under the user's minimum, 0.001 by default; a
         word without p is not filtered). A plain str and a (text, p) tuple are taken too. Whatever
         you return, the helper puts objects on the wire: {"words": [{"text": ..., "p": ...}]}.
         [] and None both mean "show none": the built-in model is not a fallback for a scenario

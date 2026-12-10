@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "description": "让本机运行的 Ollama 续写上文，取开头的词做联想。需要自行安装 Ollama 并拉取模型。",
   "command": ["python", "main.py"],
+  "command_macos": ["python3", "main.py"],
   "capabilities": ["next"],
   "env": {"OLLAMA_MODEL": "qwen2.5:0.5b"}
 }

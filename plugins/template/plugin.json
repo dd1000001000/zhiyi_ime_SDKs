@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "description": "插件模板：选词（含英文补全）和组句里上文写过的优先；组句还会用小词表自己写句子",
   "command": ["python", "main.py"],
+  "command_macos": ["python3", "main.py"],
   "capabilities": ["next", "rank", "compose"],
   "generate": true
 }

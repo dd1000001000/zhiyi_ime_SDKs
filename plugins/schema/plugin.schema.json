@@ -47,6 +47,22 @@
         "maxLength": 4096
       }
     },
+    "command_macos": {
+      "description": "macOS only: replaces command there. Windows ignores it. The Mac version is not released.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "prefixItems": [
+        {
+          "type": "string",
+          "minLength": 1
+        }
+      ],
+      "items": {
+        "type": "string",
+        "maxLength": 4096
+      }
+    },
     "capabilities": {
       "description": "next 联想, rank 选词, compose 组句, translate (glosses in learning mode), voice (speech recognition, mode final or stream). A name the host does not know makes the manifest invalid.",
       "type": "array",

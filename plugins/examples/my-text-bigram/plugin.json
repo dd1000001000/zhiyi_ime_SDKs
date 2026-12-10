@@ -4,5 +4,6 @@
   "version": "0.1.0",
   "description": "从 texts 文件夹里你自己的文章统计用字习惯，做联想、选词和组句。只用 Python 标准库，不联网。",
   "command": ["python", "main.py"],
+  "command_macos": ["python3", "main.py"],
   "capabilities": ["next", "rank", "compose"]
 }

@@ -5,7 +5,9 @@
 自测工具 `zhiyi_plugin_check.py` **不在本文件夹里**，在 SDK 的 `plugins/tools/`；本文件夹在 SDK 里时它是 `..\tools\`（`<SDK>` = `..\..`）。
 只拿到了本文件夹、找不到 SDK 时：请用户给 SDK 路径（不要去网上下），或者用第 2 节第 5 步末尾的最小自测脚本。
 协议 0 是实验性的；完整协议在 SDK 的 `plugins/docs/protocol.md`（英文 `protocol.en.md`），用户说明在
-docs/model-plugins.md（https://github.com/dd1000001000/zhiyi_ime）。本文和它们不一致时，以协议文档为准。
+docs/model-plugins.md（<https://github.com/dd1000001000/zhiyi_ime>）。本文和它们不一致时，以协议文档为准。
+本文的目录和命令是 Windows 的；平台差别见 https://github.com/dd1000001000/zhiyi_ime_SDKs 的
+`docs/windows.md` 和 `docs/macos.md`（知意的 macOS 版尚未发布）。
 
 ## 1. 插件是什么
 
@@ -32,7 +34,7 @@ JSON-RPC 2.0 消息，每条一行 UTF-8 JSON。一个插件可以做五件事�
 
 - **next**：`{"words":[{"text":"很好","p":0.31},{"text":"不错"}]}`：每项是对象，`p`（概率，0~1）可选，不知道就不写（纯字符串旧格式仍被接受，
   新写的插件只用对象；`check` 对字符串给 warning）。辅助模块里返回 `[Word("很好", 0.31), Word("不错")]`（也接受 `{"text","p"}`、`(text, p)`、纯字符串，
-  但**总是输出对象**）。带 `p` 且小于 `laya.next_min_probability`（默认 0.01）的词被去掉；超过 32 个 UTF-16 单元、含控制字符
+  但**总是输出对象**）。带 `p` 且小于 `laya.next_min_probability`（默认 0.001）的词被去掉；超过 32 个 UTF-16 单元、含控制字符
   （换行、制表符）或双向控制符、全是空白（含 U+3000、零宽字符）、重复的词也被去掉，不带首尾空格（词中间的空格可以，如 `thank you`）。
   `"p": null` 等于不带 `p`。
   **联想选了插件时，词全由插件给**：返回 `[]` 或 `None`（`result: null`）、出错、超时都是这次不出联想，**不会**改用内置模型；
@@ -111,6 +113,8 @@ JSON-RPC 2.0 消息，每条一行 UTF-8 JSON。一个插件可以做五件事�
    - `command[0]` 是 `.exe` 或解释器的名字（用户确认时在 `PATH` 里解析）；不能是 `.bat/.cmd/.ps1`；不要写 `python -I`。
      虚拟环境写它的 `python.exe`，如 `".venv\\Scripts\\python.exe"`。Microsoft Store 的 `python` 别名没装 Python 时无效，
      写真正的 `python.exe`。命令和 `env` 合计超过 2000 个字符，`plugin.json` 会被拒绝（用户无法确认），留出余量。
+   - `command_macos`：只用于 macOS（知意的 macOS 版尚未发布），在那里代替 `command`，Windows 忽略；改 `command` 时一起改。
+     macOS 上虚拟环境要放在插件文件夹外面（文件夹里不能有符号链接），写它的 `bin/python` 的绝对路径。
    - 插件的**工作目录是它的安装文件夹**（zip 解开的地方），所以 `env` 和代码里的相对路径（如 `model.gguf`）相对于它；
      更稳的是 `os.path.join(os.path.dirname(os.path.abspath(__file__)), ...)`。插件进程继承知意后台服务的环境变量，再加上
      `env`（还有 `PYTHONUTF8=1`、`PYTHONUNBUFFERED=1`，以及把 Python 字节码缓存放进数据文件夹的 `PYTHONPYCACHEPREFIX`）。服务在 Windows 登录时启动，之后新设的系统环境变量它看不到：
@@ -126,7 +130,8 @@ JSON-RPC 2.0 消息，每条一行 UTF-8 JSON。一个插件可以做五件事�
    - **不要往插件自己的文件夹里写任何东西**（缓存、日志、下载的模型、用户数据）：用户的确认覆盖这个文件夹里的每个文件，
      一写就要用户重新确认。要写就写到 `self.data_dir`（`initialize` 给的 `data_dir`，即
      `%LOCALAPPDATA%\zhiyi\plugin-data\<id>`，已经建好；旧版本的知意给空字符串，这时就不要写）。
-5. **自测**（会运行插件的程序，只运行你写的或读过的代码；工具输出乱码时设 `PYTHONIOENCODING=utf-8`）：
+5. **自测**（会运行插件的程序，只运行你写的或读过的代码；工具输出乱码时设 `PYTHONIOENCODING=utf-8`）。
+   在 macOS 上运行本文的 Python 命令时写 `python3`（那里通常没有 `python`），路径用 `/`：
    ```powershell
    python <SDK>\plugins\tools\zhiyi_plugin_check.py check <插件文件夹>            # 要 0 个 error，读完 warning
    python <SDK>\plugins\tools\zhiyi_plugin_check.py check <插件文件夹> --manifest-only   # 只查 plugin.json，不运行
@@ -182,6 +187,7 @@ JSON-RPC 2.0 消息，每条一行 UTF-8 JSON。一个插件可以做五件事�
        for p in sorted(src.rglob("*")):
            rel = p.relative_to(src)
            if p.is_dir() or skip & set(rel.parts) or p.name == "plugin.log" or p.suffix == ".pyc": continue
+           if p.name == ".DS_Store" or p.name.startswith("._"): continue   # macOS 访达的文件
            z.write(p, rel.as_posix())
    print("wrote", out, len(zipfile.ZipFile(out).namelist()), "files")
    ```

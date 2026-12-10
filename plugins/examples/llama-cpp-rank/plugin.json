@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "description": "用你自己的 GGUF 语言模型给候选词和整句打分。需要自行安装 llama-cpp-python 并下载模型。",
   "command": ["python", "main.py"],
+  "command_macos": ["python3", "main.py"],
   "capabilities": ["rank", "compose"],
   "env": {"ZHIYI_GGUF": "model.gguf", "ZHIYI_THREADS": "4"}
 }

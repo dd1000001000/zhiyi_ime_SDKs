@@ -16,6 +16,7 @@ import collections
 import math
 import os
 import re
+import sys
 
 import zhiyi_plugin
 
@@ -32,6 +33,8 @@ def read_texts(folder):
     for name in sorted(os.listdir(folder)):
         if left <= 0 or not name.lower().endswith(".txt"):
             continue
+        if sys.platform == "darwin" and name.startswith("._"):
+            continue  # macOS metadata beside a file on some disks, not text
         with open(os.path.join(folder, name), "rb") as file:
             data = file.read(left)
             cut = bool(file.read(1))  # by the cap, maybe inside a character

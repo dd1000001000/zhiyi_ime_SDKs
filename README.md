@@ -13,6 +13,7 @@
 | `plugins/template/` | 插件模板；带 `AGENTS.md`，整个文件夹交给 AI 编程助手即可接入你的模型 |
 | `plugins/examples/` | `my-text-bigram`（只用标准库，联想 + 选词 + 组句）、`llama-cpp-rank`（选词 + 组句，需 llama-cpp-python 和 GGUF）、`ollama-next`（需 Ollama） |
 | `plugins/tools/zhiyi_plugin_check.py` | 检查（`check`）和测速（`bench`）插件 |
+| [`docs/windows.md`](docs/windows.md)、[`docs/macos.md`](docs/macos.md) | 随平台不同的部分：安装、数据和日志位置、命令和 Python 的查找、确认和状态文件、权限、皮肤工具、字体 |
 | `skills/zhiyi-model-plugin/` | 给 AI 编程助手的说明：写模型插件 |
 | `skills/zhiyi-skin/`、`skins/` | 给 AI 编程助手的皮肤说明，以及皮肤格式和模板 |
 
@@ -22,7 +23,9 @@
 也可以自己写出整句）、**翻译**（学习模式里候选旁的释义）和/或**语音**（语音识别），通过标准输入输出交换 JSON-RPC 消息，任何语言都能写。
 选词、组句、联想三个场景互相独立，每个场景要么用知意内置模型，要么用一个插件；**选了插件的场景完全交给插件，不再经过内置模型**。
 翻译和语音各有一行，选“内置模型 / 插件 / 不使用”（“不使用”就是关闭翻译 / 语音输入），见 `plugins/docs/protocol.md` 第 7 节。
-默认关闭，需要用户在设置里逐个确认。协议版本 0，以后可能有不兼容的改动。
+默认关闭，需要用户在设置里逐个确认。协议版本 0，以后可能有不兼容的改动。文档对应 Windows 版知意 1.8.0。
+模型插件是 1.8.0 新增的，五种能力都需要 1.8.0 或更新版本。
+知意的 macOS 版尚未发布。目录、命令写法等随平台不同的内容见 [Windows](docs/windows.md) 和 [macOS](docs/macos.md)。
 
 > **给用户：**插件会收到用它时输入的编码、拼音和候选词，翻译插件收到要翻译的候选词，语音插件会收到麦克风录音；
 > 光标前的文字按“设置 > 模型”里每一项的“上文”字数发送（0 = 不发送，语音不收上文）。插件是以你的账户权限运行的程序，可能
@@ -32,21 +35,17 @@
 告诉它怎么问你、怎么改、怎么自测、怎么打成 zip；你只需要在“设置 > 模型 > 已安装的模型 > 导入…”里选这个 zip（设置里只能导入 zip，
 `plugin.json` 要直接在 zip 的最上层），在“设置 > 模型 > 使用哪个模型”的下拉框里选它，并自己确认对话框。
 
-自己做，三步：
+自己做，三步（Windows 上可照抄的命令见 [docs/windows.md](docs/windows.md)，macOS 见 [docs/macos.md](docs/macos.md)）：
 
-```powershell
-# 1. 复制模板到你自己的工作文件夹，文件夹名就是插件 id
-Copy-Item -Recurse plugins\template D:\work\my-plugin
-# 2. 改 main.py 和 plugin.json，然后检查（会运行插件）
-python plugins\tools\zhiyi_plugin_check.py check D:\work\my-plugin
-# 3. 打成 zip（plugin.json 在最上层，文件名 = 插件 id；现成的 Python / PowerShell 代码见 plugins/template/AGENTS.md），
-#    设置 > 模型 > 已安装的模型 > 导入… 选这个 zip；在“使用哪个模型”里为某个场景选中插件，确认，应用
-```
+1. 复制 `plugins/template/` 到你自己的工作文件夹，文件夹名就是插件 id。
+2. 改 `main.py` 和 `plugin.json`，然后检查（会运行插件）：`python plugins/tools/zhiyi_plugin_check.py check <插件文件夹>`。
+3. 打成 zip（`plugin.json` 在最上层，文件名 = 插件 id；现成的 Python / PowerShell 代码见 `plugins/template/AGENTS.md`），
+   设置 > 模型 > 已安装的模型 > 导入… 选这个 zip；在“使用哪个模型”里为某个场景选中插件，确认，应用。
 
-设置里只能导入 zip；想用文件夹的话，自己放进 `%USERPROFILE%\zhiyi\plugins\<id>\`（数据文件夹改过的用户是
-`<数据文件夹>\zhiyi\plugins\<id>\`）再点“重新加载”。确认覆盖插件文件夹里的每个文件：改了任何文件（脚本、
-模型、`plugin.json`）都要重新确认，所以插件运行时不能往自己的文件夹里写（写到 `initialize` 给的 `data_dir`）。
-改完在设置里点“重新加载”，或重新导入同名的 zip 来更新。日志在 `%LOCALAPPDATA%\zhiyi\plugin-data\<id>\plugin.log`。
+设置里只能导入 zip；想用文件夹的话，自己把它放进插件文件夹（`<id>` 子文件夹）再点“重新加载”。确认覆盖插件文件夹里的
+每个文件：改了任何文件（脚本、模型、`plugin.json`）都要重新确认，所以插件运行时不能往自己的文件夹里写（写到 `initialize`
+给的 `data_dir`）。改完在设置里点“重新加载”，或重新导入同名的 zip 来更新。日志是插件数据文件夹里的 `plugin.log`。
+这些文件夹的位置见上面的平台说明。
 
 最小的选词插件（组句同理，方法名换成 `compose`，候选是整句；组句还可以返回自己写的整句，见 `plugins/template/main.py`）：
 
@@ -97,6 +96,10 @@ templates, examples and tools.
   scenario under Settings > Models > Which model to use. The consent covers every file of the plugin's folder: any change asks again, so a plugin writes
   only into the `data_dir` it is given, never into its own folder. You can also hand the whole `plugins/template` folder to an AI coding agent and say "connect my
   model to Zhiyi IME": its `AGENTS.md` (Chinese) tells the agent how. `plugins/python/zhiyi_plugin.py` is a standard-library helper.
+- **Versions and platforms**: the documents describe Zhiyi 1.8.0 for Windows; model plugins (all five capabilities) need
+  1.8.0 or newer. The macOS version is not released. What differs by platform (folders, how commands and Python are found,
+  consent and status files, permissions, the skin tool, fonts) is in [docs/windows.md](docs/windows.md#english) and
+  [docs/macos.md](docs/macos.md#english).
 - **Skins**: `skills/zhiyi-skin/` and `skins/`.
 - **AI agents**: see `skills/`, and `plugins/template/AGENTS.md` for handing the plugin template to an agent.
 

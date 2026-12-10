@@ -27,8 +27,14 @@ $skin = Join-Path $zhiyi 'zhiyi-skin.exe'
 & $skin help
 ```
 
-If the file is not there, the installed Zhiyi IME has no skin support yet: ask the user to update
-it, and do not download a tool from elsewhere.
+Skins need Zhiyi IME 1.8.0 or later. If the file is not there on Windows, the installed Zhiyi IME
+has no skin support yet: ask the user to update it, and do not download a tool from elsewhere.
+
+On a Mac: the macOS version of Zhiyi IME is not released and there is no macOS `zhiyi-skin`. You
+can copy a template folder and edit `skin.json` and the pictures; a JSON Schema check does not
+read the pictures or check every limit; `validate`, `preview` and `apply` need Windows. Say so,
+and do not report the skin as checked. Platform notes: `docs/macos.md` at
+https://github.com/dd1000001000/zhiyi_ime_SDKs.
 
 | Command | What it does | Changes the user's data |
 | --- | --- | --- |
@@ -46,7 +52,9 @@ it, and do not download a tool from elsewhere.
 1. Ask what look the user wants and whether they have pictures they may use. Then
    `& $skin new .\<id>` (add `--template figure` for a figure standing beside the box).
 2. Edit `skin.json` and the pictures. A skin is one look (no light / dark variants): for a dark
-   skin set `"base": "moon_dark"` and give every color; for both looks make two skins.
+   skin set `"base": "moon_dark"` and give every color; for both looks make two skins. A top-level
+   `"glass": true` puts the box on the system's blur, tinted by `colors.background` as strongly as
+   its alpha says (`preview` draws it without the blur).
 3. `& $skin validate . --json`. Fix every error; read the warnings.
 4. `& $skin preview .`, then **look at** `.preview\sheet.png`, and single
    `.preview\<state>@<percent>.png` files for details. `.preview\layout.json` says where each
@@ -72,6 +80,9 @@ it, and do not download a tool from elsewhere.
   the user wants a picture over the typed line, such as a figure standing on the box's top edge.
 - Colors are `#RRGGBBAA` with the alpha LAST (not Android's `#AARRGGBB`). A font family name must be
   shorter than 32 characters.
+- Windows font names are not macOS fonts. For a skin that should also suit the macOS version
+  (not released), add `PingFang SC`, `Songti SC`, `Kaiti SC` or `Menlo` to `font.fallback` after the
+  Windows names.
 - A background picture without `slice` is stretched whole, corners too. `corner_radius` cuts the
   picture and `border_width` is drawn over it: set both to 0 to show a frame whole. Give each side of
   `padding` at least the frame width (`slice` / `scale`) plus `highlight_padding`.
@@ -80,7 +91,8 @@ it, and do not download a tool from elsewhere.
 - The shadow follows the background picture's outline; EXIF orientation is honoured (the size is the
   turned one); a JPEG or opaque PNG decoration is drawn as a rectangle.
 - `recommend_start` / `recommend_end` should come from the skin's accent color, not the default
-  blue and purple.
+  blue and purple. Without `highlight_image` their gradient also fills a selected candidate that
+  is recommended, so `highlight_text` must read on it too.
 - A background picture needs an opaque `colors.background` close to it, for the places that draw
   colors only.
 - `scale` is image pixels per DIP and `slice` is in image pixels; DIP elsewhere.

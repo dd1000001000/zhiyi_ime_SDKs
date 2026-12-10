@@ -4,7 +4,8 @@
 
 **需要你自己准备**（本 SDK 不下载任何东西）：
 
-1. `pip install llama-cpp-python`（装在 `command` 用的那个 Python 里）；
+1. `pip install llama-cpp-python`（装在 `command` 用的那个 Python 里；macOS 的做法见
+   <https://github.com/dd1000001000/zhiyi_ime_SDKs/blob/main/docs/macos.md>，知意的 macOS 版尚未发布）；
 2. 一个 GGUF 模型，放进本文件夹并命名为 `model.gguf`，或在 `plugin.json` 的 `env` 里把 `ZHIYI_GGUF`
    改成它的路径。续写（base）模型比对话模型合适。注意模型自己的许可证。
 
@@ -17,5 +18,6 @@
 `zhiyi_plugin_check.py check` 和 `bench`。
 
 Word choice and sentence composition with a GGUF model via llama-cpp-python. You install the package and provide the model
-yourself; not tested by Zhiyi against a real model. The context may be up to 1024 characters; the model's window
+yourself; not tested by Zhiyi against a real model. For macOS (that version of Zhiyi is not released) see
+https://github.com/dd1000001000/zhiyi_ime_SDKs/blob/main/docs/macos.md. The context may be up to 1024 characters; the model's window
 (`ZHIYI_CTX` in `env`, 512 tokens by default) keeps the tail nearest the caret, so raise it for long context settings.

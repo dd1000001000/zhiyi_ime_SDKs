@@ -50,6 +50,10 @@ Voice (语音) rows of Settings > Models > Which model to use (使用哪个模�
 
 ## Steps
 
+On macOS type `python3` where the commands below say `python`. The folders below are the Windows
+ones; platform differences: `docs/windows.md` and `docs/macos.md` at
+https://github.com/dd1000001000/zhiyi_ime_SDKs (the Mac version of Zhiyi is not released).
+
 1. Ask what the model is (local library, local server, remote API, rules), which job (`next`,
    `rank` for words, `compose` for whole sentences, `translate` for learning-mode glosses, `voice` for
    speech recognition, any mix), and which Python (or other .exe) has the packages.
@@ -100,6 +104,9 @@ only one.
 
 `command[0]`: a `.exe` or an interpreter name found on `PATH` when the user confirms; never `.bat`,
 `.cmd`, `.ps1`. For a virtual environment give its `python.exe`, e.g. `".venv\\Scripts\\python.exe"`.
+`command_macos` (optional; the Mac version of Zhiyi is not released) replaces `command` on macOS, Windows ignores
+it: e.g. `["python3", "main.py"]`. There, keep a virtual environment outside the plugin folder (symbolic links are
+refused) and give the absolute path of its `bin/python`.
 Changing any file of the plugin's folder (`plugin.json`, scripts, models; not `__pycache__`) needs a
 new confirmation.
 
@@ -158,7 +165,7 @@ new confirmation.
   than syllables, punctuation) are dropped silently.
 - Next words that are blank, contain control characters (line breaks, tabs) or bidirectional controls,
   are repeated, or exceed 32 UTF-16 units are dropped (a space inside, as in `thank you`, is fine); give no
-  leading or trailing spaces. `p` under 0.01 (`laya.next_min_probability`): dropped (a word without `p`, or
+  leading or trailing spaces. `p` under 0.001 (`laya.next_min_probability`): dropped (a word without `p`, or
   with `"p": null`, is not filtered).
 - Never `python -I` in `command`.
 - Different answers to the same request: answers are cached, so be deterministic where you can.

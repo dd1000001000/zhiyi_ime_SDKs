@@ -2,9 +2,13 @@
 
 [English](protocol.en.md)
 
-本文写的是知意输入法后台服务 `zhiyi-server.exe`（插件“宿主”）实际的行为。协议版本 0 是实验性的，以后可能有
-不兼容的改动。机器可读的格式见 [../schema/](../schema/)；用户侧的说明见主仓库
+本文写的是知意输入法后台服务（插件“宿主”，Windows 上是 `zhiyi-server.exe`）实际的行为。协议版本 0 是实验性的，以后可能有
+不兼容的改动。本文对应 Windows 版知意 1.8.0（模型插件是 1.8.0 新增的，五种能力都需要 1.8.0 或更新版本）。机器可读的格式见
+[../schema/](../schema/)；用户侧的说明见主仓库
 [docs/model-plugins.md](https://github.com/dd1000001000/zhiyi_ime/blob/main/docs/model-plugins.md)。
+
+文件夹和文件的位置、命令如何变成程序、进程细节等随平台不同的内容见 [Windows](../../docs/windows.md) 和
+[macOS](../../docs/macos.md)（该版本尚未发布）。
 
 ## 0. 插件取代内置模型（先读这一节）
 
@@ -23,7 +27,7 @@
 
 ## 1. 插件文件夹
 
-`%USERPROFILE%\zhiyi\plugins\<id>\`（用户选了数据文件夹时是 `<数据文件夹>\zhiyi\plugins\<id>\`）。
+每个插件是插件文件夹里的一个子文件夹 `<id>`（插件文件夹的位置见 [平台说明](../../docs/windows.md)）。
 `<id>` 即文件夹名：`[a-z0-9][a-z0-9._-]{0,63}`。
 
 ## 2. plugin.json
@@ -37,6 +41,7 @@ UTF-8（可带 BOM）的 JSON 对象，最大 64 KB，不支持注释、`NaN`。
 | `version` | 是 | 非空字符串，≤ 64 |
 | `description` | 否 | ≤ 2048 |
 | `command` | 是 | 字符串数组，1~64 项，每项 ≤ 4096。第一项是程序 |
+| `command_macos` | 否 | 只用于 macOS：在那里代替 `command`（限制相同）；Windows 忽略 |
 | `capabilities` | 是 | 非空，由 `"next"`（联想）、`"rank"`（选词）、`"compose"`（组句）、`"translate"`（翻译释义）、`"voice"`（语音识别）组成，如 `["next","rank","compose"]`。带 `"compose"` 的清单需要有组句功能的知意版本，更旧的版本会拒绝；不认识的名字让清单无效，错误信息提示“可能需要更新知意”。`translate`、`voice` 见第 7 节 |
 | `voice` | 带 `"voice"` 时必填 | 对象，`mode` 必填：`"final"`（非流式）或 `"stream"`（流式），见 7.2。其余键见 7.1 |
 | `translate` | 否 | 对象，只在带 `"translate"` 时读，见 7.1 |
@@ -46,16 +51,10 @@ UTF-8（可带 BOM）的 JSON 对象，最大 64 KB，不支持注释、`NaN`。
 
 ### command[0] 如何变成程序
 
-用户在设置里确认时解析一次，之后一直用解析出的绝对路径：
+用户在设置里确认时解析一次，之后一直用解析出的绝对路径。查找规则和参数的传法随平台不同：
+[Windows](../../docs/windows.md)、[macOS](../../docs/macos.md)。
 
-- 绝对路径：直接用；
-- 含 `\` 或 `/` 的相对路径：从插件文件夹算起；
-- 只写 `xxx.exe`：先找插件文件夹，再找 `PATH`；
-- 只写名字（`python`）：补上 `.exe`，在 `PATH` 的绝对目录里找；不找当前目录和知意的安装目录。
-  注意用的是用户确认时设置程序看到的 `PATH`，`env` 里的 `PATH` 不参与；
-- `.bat`、`.cmd`、`.ps1` 被拒绝；最终必须是存在的 `.exe`。
-
-参数按 `CommandLineToArgvW` 的规则加引号，含空格、引号的参数原样到达。确认对话框要完整显示命令行和 `env`，
+确认对话框要完整显示命令行和 `env`，
 两者合计（`env` 每项按 `NAME=value` 另加约 6 个字符的版式）超过 2000 个字符的 `plugin.json` 在读取时就被拒绝
 （报“too long to show whole”），知意和 `zhiyi_plugin_check.py` 一致。计数按 `command` 第一项原样算，
 对话框显示的是程序的完整路径，所以请留出余量。
@@ -67,22 +66,22 @@ UTF-8（可带 BOM）的 JSON 对象，最大 64 KB，不支持注释、`NaN`。
 只有名为 `__pycache__` 的文件夹（Python 的字节码缓存）不算在内；文件夹里不能有链接（junction、符号链接），有的话插件
 无效（`invalid`），也不能确认。
 
-确认记录是 `SHA-256(包摘要, 程序路径, Windows 本机标识)`（只在确认它的那台电脑上有效），存在本机
-`%LOCALAPPDATA%\zhiyi\plugin_consent.json`。包摘要是对文件夹里每个文件（递归，按相对路径的 UTF-8 字节排序，
+确认记录是 `SHA-256(包摘要, 程序路径, 本机标识)`（只在确认它的那台电脑上有效），存在本机的
+`plugin_consent.json`（位置见平台说明）。包摘要是对文件夹里每个文件（递归，按相对路径的 UTF-8 字节排序，
 分隔符用 `/`，大小写照原样）依次计算的 SHA-256：相对路径、一个 0 字节、8 字节小端的文件大小、文件内容。
 旧格式的记录（`plugin.json` 字节 + 程序路径 + 本机标识）不再匹配，要重新确认一次。插件不要也不应写这个文件。
 
 宿主在每次启动插件进程前（以及重新加载、输入法重启时）读一遍整个文件夹算包摘要，插件运行期间不再读：
 运行中改了文件夹，进程照常运行，**下次重新加载或重启时**才要求重新确认。确认记录里没有这个插件（或记下的程序
-不是还在的绝对路径 `.exe`）时不读文件夹，插件直接是 `needs_consent`；输入法服务在读的过程中退出，插件的状态不变。
+不是还在的绝对路径程序，Windows 上还须是 `.exe`）时不读文件夹，插件直接是 `needs_consent`；输入法服务在读的过程中退出，插件的状态不变。
 
 **插件不要往自己的文件夹里写任何东西**（缓存、日志、用户数据、下载的模型）：一写就要重新确认。要写的东西放到
-`initialize` 给的 `data_dir`（即 `%LOCALAPPDATA%\zhiyi\plugin-data\<id>`，宿主会建好；Python 助手里是
-`self.data_dir`）。宿主自己的 `plugin.log` 也在那里。用户在设置里可以点“打开插件数据文件夹”看它；删除插件时，
-数据文件夹也一起移到回收站。宿主把 `PYTHONPYCACHEPREFIX` 指到 `data_dir\pycache`，所以 Python 的 `.pyc` 写在数据文件夹里
+`initialize` 给的 `data_dir`（每个插件一个数据文件夹，位置见平台说明，宿主会建好；Python 助手里是
+`self.data_dir`）。宿主自己的 `plugin.log` 也在那里。用户在设置里可以点“打开插件数据文件夹”看它。
+宿主把 `PYTHONPYCACHEPREFIX` 指到 `data_dir` 里的 `pycache`，所以 Python 的 `.pyc` 写在数据文件夹里
 （只有第一次启动要编译），不写进插件文件夹，也不读那里的 `__pycache__`；没有数据文件夹时改设
 `PYTHONDONTWRITEBYTECODE=1`，不写字节码。注意数据文件夹是用户自己可写的，缓存在那里的 `.pyc` 不受确认保护：这只是把
-`__pycache__` 不在摘要里的缺口移出了插件包，并没有堵上（确认记录本来也挡不住同一个 Windows 用户自己改文件）。
+`__pycache__` 不在摘要里的缺口移出了插件包，并没有堵上（确认记录本来也挡不住同一个用户自己改文件）。
 
 插件运行时撤销确认（确认记录被改掉，或确认过的程序不见了）：正在运行的进程**继续运行到下一次重新加载**（点“重新加载”、改插件设置使它重启、输入法重启），期间状态里有 `"consent_withdrawn": true`，设置里会显示确认已撤销、下次重新加载时停止。之后它不会再启动（崩溃或闲置停止后也不会），状态为 `needs_consent`，直到重新确认。
 
@@ -92,12 +91,11 @@ UTF-8（可带 BOM）的 JSON 对象，最大 64 KB，不支持注释、`NaN`。
 |---|---|
 | 个数 | 一个插件一个进程；同时被选为联想、选词、组句时也只有一个 |
 | 工作目录 | 插件文件夹 |
-| 环境 | 后台服务的环境 + `PYTHONUTF8=1`、`PYTHONUNBUFFERED=1`、`PYTHONPYCACHEPREFIX=<data_dir>\pycache`（没有 `data_dir` 时改为 `PYTHONDONTWRITEBYTECODE=1`），再按 `env` 增加或覆盖（不要字节码缓存就在 `env` 里设 `PYTHONDONTWRITEBYTECODE=1`） |
-| 窗口、优先级 | 无窗口；低于正常（BELOW_NORMAL），语音会话等它时（按下语音键到识别结束）为正常优先级 |
-| 子进程 | 和插件在同一个作业对象里，插件被结束时一起结束 |
-| 标准输入/输出 | 只用于协议。只继承这三个句柄 |
-| 标准错误 | 追加到 `%LOCALAPPDATA%\zhiyi\plugin-data\<id>\plugin.log`（不在插件文件夹里），约 1 MB 封顶（满了从头写） |
-| 可写的文件夹 | `%LOCALAPPDATA%\zhiyi\plugin-data\<id>`，`initialize` 的 `data_dir`；插件文件夹本身不能写（见“确认”） |
+| 环境 | 后台服务的环境 + `PYTHONUTF8=1`、`PYTHONUNBUFFERED=1`、`PYTHONPYCACHEPREFIX`（`data_dir` 里的 `pycache`；没有 `data_dir` 时改为 `PYTHONDONTWRITEBYTECODE=1`），再按 `env` 增加或覆盖（不要字节码缓存就在 `env` 里设 `PYTHONDONTWRITEBYTECODE=1`） |
+| 子进程 | 插件被结束时一起结束 |
+| 标准输入/输出 | 只用于协议 |
+| 标准错误 | 追加到数据文件夹里的 `plugin.log`（不在插件文件夹里），约 1 MB 封顶（满了从头写） |
+| 可写的文件夹 | 插件的数据文件夹，即 `initialize` 的 `data_dir`；插件文件夹本身不能写（见“确认”） |
 | 启动 | 第一次需要时 |
 | 空闲 | 10 分钟没有请求就停止，下次需要时再启动 |
 | 停止 | 发 `shutdown` 通知，然后关闭标准输入；2 秒后还没退出就结束（输入法服务自己退出时只等约 1.5 秒） |
@@ -158,7 +156,7 @@ JSON-RPC 2.0；每条是一个 UTF-8 JSON 对象，占一行，以 `\n` 结束�
 
 - `{"words":[…]}`，最好的在前。每项是对象 `{"text":…,"p":…}`：`text` 是词，`p`（可选）是概率，0 到 1 之间的数字，不知道就不写。
   （为兼容旧插件，宿主仍接受纯字符串，等于不带 `p` 的对象；新写的插件请只用对象。）
-- 带 `p` 时：`p` 不是数字（`null` 除外）或小于 `laya.next_min_probability`（默认 0.01）的词被去掉。不带 `p` 不过滤；
+- 带 `p` 时：`p` 不是数字（`null` 除外）或小于 `laya.next_min_probability`（默认 0.001）的词被去掉。不带 `p` 不过滤；
   `"p": null` 等于不带 `p`。
 - 超过 32 个 UTF-16 单元、含控制字符（C0、DEL、C1，含换行、制表符、U+2028/2029）、含双向控制符
   （U+061C、U+200E/F、U+202A–202E、U+2066–2069）、什么也看不见（只有空格和 U+00A0、U+200B、U+200D、U+FEFF 这类
@@ -359,7 +357,7 @@ JSON-RPC 2.0；每条是一个 UTF-8 JSON 对象，占一行，以 `\n` 结束�
 
 ## 6. 状态
 
-宿主把每个插件的状态写到 `%LOCALAPPDATA%\zhiyi\plugin_status.json`：
+宿主把每个插件的状态写到 `plugin_status.json`（位置见平台说明）：
 `{id: {state, last_error, calls, p50_ms, p95_ms, time}}`，`state` 为 `idle`、`starting`、`running`、`stopping`、
 `restarting`、`disabled`、`needs_consent`、`invalid`。运行中的插件的确认被撤销时，它的条目还有 `"consent_withdrawn": true`（下次重新加载时停止）。
 还可能有：`timeout_restarts`（最近超时重启的次数，见 7.4）、`needs_voice_ack: true`（被选为语音、但还没“确认语音”）、

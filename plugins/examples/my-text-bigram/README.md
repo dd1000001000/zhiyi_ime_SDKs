@@ -14,6 +14,8 @@
   `plugin.json` 的 `env` 里可以用 `MY_TEXT_DIR` 指定别的文件夹。
 
 安装：把本文件夹复制到 `%USERPROFILE%\zhiyi\plugins\my-text-bigram\`。需要 `PATH` 里有 Python 3.8 以上。
+本文的路径是 Windows 的；平台说明见 https://github.com/dd1000001000/zhiyi_ime_SDKs
+（`docs/windows.md`、`docs/macos.md`，知意的 macOS 版尚未发布）。
 
 A standard-library example: it counts what follows what in your own `.txt` files and uses
 that for next words, word choice and sentence composition. A scenario with a plugin is served by the plugin alone (no built-in model scores or falls back), so when the texts say
@@ -26,4 +28,5 @@ Your own texts: make `texts\` in the plugin's data folder, `%LOCALAPPDATA%\zhiyi
 changing the texts there **needs no new confirmation**; while that folder is missing, the packaged
 `texts\sample.txt` is read. Changing any file in the plugin's own folder (its `texts\` included) changes the
 plugin, and "Reload" asks for the confirmation again. `MY_TEXT_DIR` in the `env` of `plugin.json` names
-another folder.
+another folder. The paths here are the Windows ones; platform notes (`docs/windows.md`, `docs/macos.md`; the Mac
+version of Zhiyi is not released): https://github.com/dd1000001000/zhiyi_ime_SDKs

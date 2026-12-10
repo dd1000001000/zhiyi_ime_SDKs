@@ -1,7 +1,10 @@
 # Zhiyi IME skin format (schema_version 1)
 
 The reference of the skill zhiyi-skin; the same text as docs/skins.en.md of
-https://github.com/dd1000001000/zhiyi_ime (the format and behavior sections).
+https://github.com/dd1000001000/zhiyi_ime (the format and behavior sections), with a few added
+notes, some of them for authors on a Mac (the macOS version of Zhiyi IME is not released). The folders
+here are the Windows ones; platform notes: `docs/windows.md` and `docs/macos.md` at
+https://github.com/dd1000001000/zhiyi_ime_SDKs.
 
 ## skin.json
 
@@ -32,7 +35,7 @@ Unknown keys give a warning and are ignored. Lengths are in DIP (pixels at 100 %
 | `name` | Required, at most 40 characters |
 | `name_en`, `version`, `author`, `description`, `license`, `$schema` | Optional |
 | `base` | The built-in theme that supplies colors you do not give: `moon_light` (default) or `moon_dark`. Choosing the skin also sets the candidate window's light / dark mode to it. The colors are those of the two themes before 1.8.0 (the built-in look became glass then; skins are not affected and draw as before) |
-| `glass` | Optional. `true` puts the candidate window on the system's blur of what is behind it (the plain blur from Windows 10 1803, as the built-in look; the window is cut to the skin's `round_corner_ex` corners); the opacity of `colors.background` is how strong the tint over it is (an opaque color gives 70% in light mode, 75% in dark mode). With transparency effects off, high contrast, remote desktop or battery saver there is no backdrop and the skin draws as usual. Default `false` |
+| `glass` | Optional. `true` puts the candidate window on the system's blur of what is behind it (the plain blur from Windows 10 1803, as the built-in look; the window is cut to the skin's `corner_radius`); the opacity of `colors.background` is how strong the tint over it is (an opaque color gives 70% in light mode, 75% in dark mode). With transparency effects off, high contrast, remote desktop or battery saver there is no backdrop and the skin draws as usual. `preview` draws the skin without the blur. Default `false` |
 | `candidate` | The look of the candidate window (below) |
 
 Merge order: `candidate` → `candidate.layouts.horizontal` / `vertical` (by candidate layout).
@@ -49,6 +52,10 @@ skins; the dark one has `"base": "moon_dark"` and gives every color it uses.
   treated as "not installed" and only gives the "none of these fonts is installed" warning. For
   example "Bahnschrift SemiBold SemiCondensed" (34 characters) does not work; write the 31-character
   name GDI cuts it to, "Bahnschrift SemiBold SemiConden" (the name the font list shows).
+  Windows names such as `Microsoft YaHei`, `KaiTi` or `Consolas` are not macOS fonts. So that a
+  skin can also suit the coming macOS version (not released), add Mac families to `fallback` after
+  the Windows ones (`PingFang SC`, `Songti SC`, `Kaiti SC`, `Menlo`); on Windows a name that is
+  not installed is skipped.
 - `colors`: `#RGB`, `#RRGGBB`, `#RRGGBBAA` or `transparent`. **The alpha comes last** (`#RRGGBBAA`),
   not Android's `#AARRGGBB`: `#80FF0000` here is fully transparent (alpha `00`) and shows nothing.
   `validate` warns when a color that paints text or a background (`background`, `text`, `label`,
@@ -63,6 +70,11 @@ skins; the dark one has `"base": "moon_dark"` and gives every color it uses.
   - Other: `hover_background`, `divider`, `page_arrow`, `placeholder_text`, `recommend_start`,
     `recommend_end` (the sparkle, wash and gradient of the recommended candidate; take them from
     the skin's accent color, not the default blue and purple)
+  - Without `highlight_image`, a selected candidate that is also recommended is filled with the
+    `recommend_start` to `recommend_end` gradient instead of `highlight_background`:
+    `highlight_text` must read on it too.
+  - A hovered candidate's comment is drawn in `text`; a page arrow that cannot be used is drawn in
+    `preedit_text`.
 - `geometry` (what you leave out follows the user's layout): `corner_radius` 0–32, `border_width`
   0–4, `padding` {x, y} 0–300, `preedit_gap` 0–40, `candidate_gap` / `row_gap` / `label_gap` 0–60,
   `highlight_padding` {x, y} 0–24, `highlight_corner_radius` 0–16, `min_width` 0–2000, `max_width`
@@ -149,7 +161,9 @@ there, and is hidden only when it lies wholly off the screen (reason `off_screen
 - **EXIF orientation is honoured** (values 1–8, in a JPEG's EXIF segment or a PNG's `eXIf` chunk):
   the picture is drawn upright, the way photo viewers show it, and its width and height are those of
   the turned picture everywhere (`slice`, the decoration's own size, `validate`, `preview`, the size
-  limits). ICC profiles and gAMA are ignored. An APNG shows its first frame only.
+  limits). ICC profiles and gAMA are ignored, so export pictures in sRGB (Display P3 exports and
+  macOS screenshots look different, usually duller). A DPI tag (144 dpi) does nothing: write
+  `scale` 2. An APNG shows its first frame only.
 - When `width` and / or `height` is given, a decoration or `preedit_icon` does not use `scale` (the
   size comes from the given sides and the picture's ratio alone).
 - `candidate.layouts.<layout>` goes inside `candidate` (at the top level it is an unknown key); its
@@ -168,7 +182,9 @@ the import fail even when `skin.json` does not use it; the error names the file.
 `.gif` path gets the path-format error ("an image path must be relative ... .png/.jpg/.jpeg"), not
 an image-type error; the totals (too many pictures, too many bytes decoded) have no JSON pointer.
 Paths are relative inside the skin folder (letters, digits,
-`._@-`, `/` separators); no `..`, drive letters or links.
+`._@-`, `/` separators); no `..`, drive letters or links. Write `src` with the file's exact letter
+case and name the file `skin.json` in lower case: Windows does not mind, a case-sensitive file
+system does.
 
 ## Behavior
 

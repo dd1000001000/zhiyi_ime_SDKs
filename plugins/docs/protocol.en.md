@@ -2,10 +2,14 @@
 
 [中文](protocol.md)
 
-This describes what the input method's background service `zhiyi-server.exe` (the "host") actually
-does. Protocol 0 is experimental and may change incompatibly. Machine-readable formats are in
+This describes what the input method's background service (the "host"; `zhiyi-server.exe` on Windows)
+actually does. Protocol 0 is experimental and may change incompatibly. It describes Zhiyi 1.8.0 for Windows
+(model plugins, all five capabilities, are new in 1.8.0 and need it or newer). Machine-readable formats are in
 [../schema/](../schema/); the user's view is in
 [docs/model-plugins.en.md](https://github.com/dd1000001000/zhiyi_ime/blob/main/docs/model-plugins.en.md).
+
+What differs by platform (where folders and files are, how the command becomes a program, details of the process)
+is in [Windows](../../docs/windows.md#english) and [macOS](../../docs/macos.md#english) (that version is not released).
 
 ## 0. A plugin replaces the built-in model (read this first)
 
@@ -31,7 +35,7 @@ by a model either), not in an order the built-in model made.
 
 ## 1. Plugin folder
 
-`%USERPROFILE%\zhiyi\plugins\<id>\` (with a chosen data folder, `<data folder>\zhiyi\plugins\<id>\`).
+Each plugin is a subfolder `<id>` of the plugins folder (where that is: [platform notes](../../docs/windows.md#english)).
 `<id>` is the folder's name: `[a-z0-9][a-z0-9._-]{0,63}`.
 
 ## 2. plugin.json
@@ -46,6 +50,7 @@ ignored.
 | `version` | yes | non-empty string, ≤ 64 |
 | `description` | no | ≤ 2048 |
 | `command` | yes | 1 to 64 strings, each ≤ 4096; the first is the program |
+| `command_macos` | no | macOS only: replaces `command` there (same limits); Windows ignores it |
 | `capabilities` | yes | non-empty, from `"next"` (next words), `"rank"` (word choice), `"compose"` (sentence composition), `"translate"` (glosses) and `"voice"` (speech recognition), e.g. `["next","rank","compose"]`. A manifest with `"compose"` needs a Zhiyi version that has sentence composition; older ones refuse it. A name the host does not know makes the manifest invalid, and the message says a newer Zhiyi may be needed. `translate` and `voice`: section 7 |
 | `voice` | with `"voice"` | an object; `mode` is required: `"final"` (non-streaming) or `"stream"` (streaming), see 7.2. The other keys: 7.1 |
 | `translate` | no | an object, read only with `"translate"`, see 7.1 |
@@ -55,17 +60,10 @@ ignored.
 
 ### How command[0] becomes a program
 
-Resolved once, when the user confirms in Settings; the absolute path found is used from then on:
+Resolved once, when the user confirms in Settings; the absolute path found is used from then on. The search rules and
+how arguments are passed differ by platform: [Windows](../../docs/windows.md#english), [macOS](../../docs/macos.md#english).
 
-- an absolute path is used as it is;
-- a relative path with `\` or `/` starts at the plugin's folder;
-- a bare `xxx.exe` is looked for in the plugin's folder, then in `PATH`;
-- a bare name (`python`) gets `.exe` and is looked for in the absolute folders of `PATH`; never the
-  current folder or Zhiyi's install folder. It is the `PATH` Settings sees; a `PATH` in `env` plays
-  no part;
-- `.bat`, `.cmd`, `.ps1` are refused; the result must be an existing `.exe`.
-
-Arguments are quoted by the `CommandLineToArgvW` rules. The confirmation dialog shows the command
+The confirmation dialog shows the command
 line and `env` whole, so a manifest whose command line plus `env` (each entry as `NAME=value` with
 about 6 characters of layout) is over 2000 characters is refused when it is read ("too long to show whole"),
 both by Zhiyi and by `zhiyi_plugin_check.py`. The count uses the command's first part as written; the dialog
@@ -80,8 +78,8 @@ plugins folder by hand and picked up with "Reload". Only folders named `__pycach
 cache) are left out. The folder may not hold links (junctions, symbolic links): with one the plugin is
 `invalid` and cannot be confirmed.
 
-The record is `SHA-256(package digest, program path, Windows machine identifier)` (valid on the
-computer it was given on), kept on this computer in `%LOCALAPPDATA%\zhiyi\plugin_consent.json`. The
+The record is `SHA-256(package digest, program path, machine identifier)` (valid on the
+computer it was given on), kept on this computer in `plugin_consent.json` (where: platform notes). The
 package digest is SHA-256 over every file in the folder (recursively, sorted by the UTF-8 bytes of the
 relative path, `/` between the parts, case kept), each as: the relative path, a 0 byte, the size as 8
 bytes little-endian, the contents. A record of the old form (the bytes of `plugin.json`, the program
@@ -90,21 +88,21 @@ path and the machine identifier) no longer matches: confirm once more. A plugin 
 The host reads the whole folder for the package digest before each start of the plugin's process (so
 also at a reload and when the IME restarts), not while it runs: a folder changed while the plugin runs
 keeps it running, and **the next reload or restart** asks for the confirmation again. With no record for
-the plugin (or one whose program is not an absolute `.exe` that is still there) the folder is not read and
+the plugin (or one whose program is not an absolute path that is still there, on Windows an `.exe`) the folder is not read and
 the plugin is `needs_consent` at once; when the IME's service stops during the reading, the plugin's state
 does not change.
 
 **A plugin must not write anything into its own folder** (caches, logs, user data, downloaded models):
 any write there means confirming it again. Write into the `data_dir` given in `initialize`
-(`%LOCALAPPDATA%\zhiyi\plugin-data\<id>`, made by the host; `self.data_dir` in the Python helper). The
-host's own `plugin.log` is there too. In Settings the user can click "Open plugin data folder" to see it;
-deleting the plugin sends its data folder to the Recycle Bin too. The host points `PYTHONPYCACHEPREFIX` at
-`data_dir\pycache`, so Python writes its `.pyc` files into the data folder (only the first start compiles),
+(one data folder per plugin, where: platform notes; made by the host; `self.data_dir` in the Python helper). The
+host's own `plugin.log` is there too. In Settings the user can click "Open plugin data folder" to see it.
+The host points `PYTHONPYCACHEPREFIX` at
+`pycache` inside `data_dir`, so Python writes its `.pyc` files into the data folder (only the first start compiles),
 never into the plugin's folder, and does not read the plugin's `__pycache__`; without a data folder it sets
 `PYTHONDONTWRITEBYTECODE=1` instead and no bytecode is written. Note that the data folder is writable by
 the user, so the `.pyc` files cached there are not covered by the consent: this moves the gap left by
 `__pycache__` not being in the digest out of the package rather than closing it (the consent record does not
-stop the same Windows user from changing files anyway).
+stop the same user from changing files anyway).
 
 Consent withdrawn while the plugin runs (the record changed, or the confirmed program gone): the running process **keeps running until the next reload** ("Reload", a settings change that restarts it, the IME restarting). Meanwhile its status has `"consent_withdrawn": true` and Settings says the consent was withdrawn and the plugin stops at the next reload. It is not started again after that (nor after a crash or an idle stop): its state is `needs_consent` until it is confirmed again.
 
@@ -114,12 +112,11 @@ Consent withdrawn while the plugin runs (the record changed, or the confirmed pr
 |---|---|
 | Count | one process per plugin, also when chosen for next words, word choice and sentence composition at once |
 | Working folder | the plugin's folder |
-| Environment | the service's, plus `PYTHONUTF8=1`, `PYTHONUNBUFFERED=1`, `PYTHONPYCACHEPREFIX=<data_dir>\pycache` (`PYTHONDONTWRITEBYTECODE=1` instead when there is no `data_dir`), then `env` (for no bytecode cache, set `PYTHONDONTWRITEBYTECODE=1` in `env`) |
-| Window, priority | none; below normal (normal while a voice session waits for the plugin: from the voice key until recognition ends) |
-| Child processes | in the same job object: ended with the plugin |
-| stdin / stdout | the protocol only; just the three standard handles are inherited |
-| stderr | appended to `%LOCALAPPDATA%\zhiyi\plugin-data\<id>\plugin.log` (not in the plugin's folder), about 1 MB at most (then started over) |
-| Writable folder | `%LOCALAPPDATA%\zhiyi\plugin-data\<id>`, `data_dir` in `initialize`; the plugin's own folder must not be written (see "Consent") |
+| Environment | the service's, plus `PYTHONUTF8=1`, `PYTHONUNBUFFERED=1`, `PYTHONPYCACHEPREFIX` (`pycache` inside `data_dir`; `PYTHONDONTWRITEBYTECODE=1` instead when there is no `data_dir`), then `env` (for no bytecode cache, set `PYTHONDONTWRITEBYTECODE=1` in `env`) |
+| Child processes | ended with the plugin |
+| stdin / stdout | the protocol only |
+| stderr | appended to `plugin.log` in the data folder (not in the plugin's folder), about 1 MB at most (then started over) |
+| Writable folder | the plugin's data folder, `data_dir` in `initialize`; the plugin's own folder must not be written (see "Consent") |
 | Start | when first needed |
 | Idle | stopped after 10 minutes without requests, started again when needed |
 | Stop | a `shutdown` notification, then stdin is closed; ended after 2 s (about 1.5 s when the service itself exits) |
@@ -195,7 +192,7 @@ Answer:
   to 1, left out when unknown. (For old plugins the host still accepts a plain string, the same as an object without `p`; a new plugin
   should use objects only.)
 - With a `p`: a word whose `p` is a non-number other than `null`, or is under `laya.next_min_probability`
-  (default 0.01), is dropped. Without `p` nothing is filtered; `"p": null` is the same as no `p`.
+  (default 0.001), is dropped. Without `p` nothing is filtered; `"p": null` is the same as no `p`.
 - Words over 32 UTF-16 units, with control characters (C0, DEL, C1, line breaks, tabs, U+2028/2029),
   with bidirectional controls (U+061C, U+200E/F, U+202A-202E, U+2066-2069), blank (nothing but spaces
   and invisible characters such as U+00A0, U+200B, U+200D, U+FEFF) or repeated are dropped; words are
@@ -436,7 +433,7 @@ such (committed text shows up in later `context`).
 
 ## 6. Status
 
-The host writes `%LOCALAPPDATA%\zhiyi\plugin_status.json`:
+The host writes `plugin_status.json` (where: platform notes):
 `{id: {state, last_error, calls, p50_ms, p95_ms, time}}` with `state` one of `idle`, `starting`,
 `running`, `stopping`, `restarting`, `disabled`, `needs_consent`, `invalid`. A running plugin whose consent was withdrawn also has `"consent_withdrawn": true` (it stops at the next reload). Optional
 members too: `timeout_restarts` (a count of recent timeout restarts, 7.4), `needs_voice_ack: true` (chosen for voice,
