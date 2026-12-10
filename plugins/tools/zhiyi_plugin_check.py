@@ -8,16 +8,23 @@
 Both RUN the plugin's program, with your account's rights: only check code you trust. Nothing in
 Zhiyi's settings or folders is read or changed. Standard library only, Python 3.8 or newer.
 
+Zhiyi's consent covers every file in the plugin's folder: "check" fails when the plugin changed
+anything there while it ran (it would need consent again). The plugin gets a temporary data folder
+("data_dir" in initialize, as the host gives %LOCALAPPDATA%/zhiyi/plugin-data/<id>), removed at the end.
+
 Exit status: 0 fine (warnings allowed), 1 warnings with --strict, 2 errors.
 """
 import argparse
+import base64
 import json
 import math
 import os
 import queue
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -26,12 +33,39 @@ MAX_MANIFEST = 64 * 1024
 MAX_LINE = 1024 * 1024
 MAX_NESTING = 64
 MAX_WORD_UNITS = 32          # UTF-16
+MAX_SENTENCES = 16           # the host reads this many of a compose answer's "sentences"
+MAX_SENTENCE_CHARS = 64      # a written sentence is 1..64 characters
 MIN_PROBABILITY = 0.01       # laya.next_min_probability's default
 START_TIMEOUT = 120.0
 CALL_TIMEOUT = 60.0
 STOP_GRACE = 2.0
 MOST_SHOWN_COMMAND = 2000    # command and environment the consent dialog can show whole
 METHOD_NOT_FOUND = -32601
+# 联想, 选词, 组句, 翻译 (glosses in learning mode), 语音 (speech recognition, mode "final" or "stream")
+CAPABILITIES = ("next", "rank", "compose", "translate", "voice")
+CAPABILITIES_ERROR = ('"capabilities" must list "next", "rank", "compose", "translate" and/or "voice" '
+                      '(a newer Zhiyi may be needed)')
+VOICE_MODES = ("final", "stream")
+TRANSLATE_SOURCES = ("zh", "en")
+TRANSLATE_TARGETS = ("en", "ja", "ko", "fr", "de", "es", "ru", "zh")
+# Settings > Models: each row's Context number (code points before the caret), 0-1024. A plugin gets
+# exactly that many (engine/include/cxxime/config.h, ContextConfig).
+MAX_CONTEXT_CHARS = 1024
+CONTEXT_DEFAULTS = {"rank": 128, "compose": 128, "next": 256, "translate": 32}
+MAX_TRANSLATE_ITEMS = 100    # a translate page
+MAX_POS_TAGS = 8             # read of a gloss's "pos"
+MAX_ALTERNATIVES = 2         # read of a translation's "alternatives"
+MAX_SENSE_BYTES = 96         # a gloss is cut to this many bytes
+MIN_TRANSLATE_TIMEOUT = 1.0  # the host never gives a translate request less
+CANCEL_GRACE = 10.0          # a cancelled request must still be answered within this long
+MAX_NOTIFICATION = 16 * 1024  # a voice.partial / voice.progress line over this is dropped
+MAX_VOICE_TEXT = 2047        # bytes of a recognised text or partial the host keeps
+VOICE_BUDGET_MAX = 180.0     # seconds: the longest final answer the host waits for
+SAMPLE_RATE = 16000
+STREAM_PACKET = 3 * 512      # samples of one voice.audio packet
+NO_SPEECH = -32010
+MODE_MISMATCH = -32012
+CANCELLED = -32800
 
 
 class Report:
@@ -111,12 +145,19 @@ def load_manifest(folder):
         raw = None
     if raw is None or len(raw) > MAX_MANIFEST:
         raise ManifestError("plugin.json is missing, unreadable or over 64 KB")
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff") or b"\0" in raw[:4]:
+        raise ManifestError("plugin.json is not UTF-8 text (it looks like UTF-16): save it as UTF-8")
     try:
-        data = json.loads(raw.decode("utf-8-sig"), parse_constant=_no_constant, parse_float=_finite)
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise ManifestError("plugin.json is not valid UTF-8 text (a legacy code page such as GBK?): "
+                            "save it as UTF-8")
+    try:
+        data = json.loads(text, parse_constant=_no_constant, parse_float=_finite)
     except (ValueError, RecursionError) as error:
         raise ManifestError("plugin.json is not a JSON object (%s)" % error)
     if not isinstance(data, dict):
-        raise ManifestError("plugin.json is not a JSON object")
+        raise ManifestError("plugin.json is not a JSON object (it must be JSON saved as UTF-8)")
 
     protocol = data.get("protocol")
     if type(protocol) is not int or protocol != PROTOCOL:
@@ -139,15 +180,27 @@ def load_manifest(folder):
     manifest["command"] = command
 
     capabilities = data.get("capabilities")
+    known = CAPABILITIES
     if (not isinstance(capabilities, list) or not capabilities
-            or any(item not in ("next", "rank") for item in capabilities)):
-        raise ManifestError('"capabilities" must list "next" and/or "rank"')
-    manifest["capabilities"] = [name for name in ("next", "rank") if name in capabilities]
+            or any(not isinstance(item, str) or item not in known for item in capabilities)):
+        raise ManifestError(CAPABILITIES_ERROR)
+    # What this tool starts the plugin with and asks (the host grants what the user chose of these).
+    manifest["capabilities"] = [name for name in CAPABILITIES if name in capabilities]
+    manifest["declared"] = list(manifest["capabilities"])
+    if "voice" in capabilities:
+        manifest["voice"] = _voice_options(data)
+    if "translate" in capabilities:
+        manifest["translate"] = _translate_options(data)
 
     combine = _text_member(data, "combine", 16, False, "replace")
     if combine not in ("replace", "add"):
         raise ManifestError('"combine" must be "replace" or "add"')
-    manifest["combine"] = combine
+    manifest["combine"] = combine  # "add" is read but treated as "replace" since v2
+
+    generate = data.get("generate", False)
+    if type(generate) is not bool:
+        raise ManifestError('"generate" must be true or false')
+    manifest["generate"] = generate
 
     env = data.get("env", {})
     if not isinstance(env, dict) or len(env) > 64:
@@ -159,7 +212,80 @@ def load_manifest(folder):
         if _utf8_length(value) > 4096 or "\0" in value:
             raise ManifestError('a value in "env" is too long')
     manifest["env"] = env
+    # The consent dialog shows the command and the environment whole; what it cannot show cannot be
+    # confirmed, so the host refuses such a manifest when it reads it (plugin_manifest.cc).
+    shown = shown_units(command, env)
+    if shown > MOST_SHOWN_COMMAND:
+        raise ManifestError("the command and environment are too long to show whole (%d characters, "
+                            "%d at most)" % (shown, MOST_SHOWN_COMMAND))
     return manifest
+
+
+def _bool_option(options, scope, name, default):
+    value = options.get(name, default)
+    if type(value) is not bool:
+        raise ManifestError('"%s.%s" must be true or false' % (scope, name))
+    return value
+
+
+def _whole_option(options, scope, name, least, most, default):
+    value = options.get(name, default)
+    if type(value) is not int or not least <= value <= most:
+        raise ManifestError('"%s.%s" must be a whole number from %d to %d' % (scope, name, least, most))
+    return value
+
+
+def _codes_option(options, name, allowed, message, default):
+    value = options.get(name, default)
+    if (not isinstance(value, list) or not value or len(value) > 32
+            or any(not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,16}", code)
+                   or (allowed and code not in allowed) for code in value)):
+        raise ManifestError(message)
+    return list(value)
+
+
+def _voice_options(data):
+    """plugin.json's "voice" object, as plugin_manifest.cc reads it (F3 design, section 3)."""
+    options = data.get("voice")
+    if not isinstance(options, dict):
+        raise ManifestError('"voice" must be an object with "mode" ("final" or "stream")')
+    mode = options.get("mode")
+    if not isinstance(mode, str) or mode not in VOICE_MODES:
+        raise ManifestError('"voice.mode" must be "final" or "stream"')
+    stream = mode == "stream"
+    out = {"mode": mode}
+    out["languages"] = _codes_option(options, "languages", (),
+                                     '"voice.languages" must be a list of language codes',
+                                     ["auto", "zh", "en", "yue"])
+    for name, default in (("itn", False), ("hotwords", False), ("punctuated", True), ("cloud", False)):
+        out[name] = _bool_option(options, "voice", name, default)
+    out["max_seconds"] = _whole_option(options, "voice", "max_seconds", 5, 300, 300)
+    out["timeout_ms"] = _whole_option(options, "voice", "timeout_ms", 2000, 60000,
+                                      10000 if stream else 15000)
+    out["load_timeout_ms"] = _whole_option(options, "voice", "load_timeout_ms", 5000, 120000, 30000)
+    rtf = options.get("rtf", 0.5 if stream else 1.0)
+    if type(rtf) not in (int, float) or not 0 <= rtf <= 3:
+        raise ManifestError('"voice.rtf" must be a number from 0 to 3')
+    out["rtf"] = float(rtf)
+    return out
+
+
+def _translate_options(data):
+    """plugin.json's "translate" object (optional)."""
+    options = data.get("translate", {})
+    if not isinstance(options, dict):
+        raise ManifestError('"translate" must be an object')
+    out = {
+        "sources": _codes_option(options, "sources", TRANSLATE_SOURCES,
+                                 '"translate.sources" must list "zh" and/or "en"', list(TRANSLATE_SOURCES)),
+        "targets": _codes_option(options, "targets", TRANSLATE_TARGETS,
+                                 '"translate.targets" must list codes of en, ja, ko, fr, de, es, ru, zh',
+                                 list(TRANSLATE_TARGETS)),
+    }
+    for name in ("pos", "alternatives", "cloud"):
+        out[name] = _bool_option(options, "translate", name, False)
+    out["timeout_ms"] = _whole_option(options, "translate", "timeout_ms", 1000, 30000, 10000)
+    return out
 
 
 def _is_absolute(path):
@@ -223,6 +349,15 @@ def _utf16_units(text):
     return len(text.encode("utf-16-le", "replace")) // 2
 
 
+def shown_units(command, env, program=None):
+    """What the consent dialog shows for the command and environment, in UTF-16 units. The host
+    counts command[0] as the program when it reads the manifest (`program` is None); the dialog
+    shows the resolved program."""
+    line = command_line(command[0] if program is None else program, command)
+    return _utf16_units(line) + sum(6 + _utf16_units(name) + _utf16_units(value)
+                                    for name, value in env.items())
+
+
 def check_manifest(folder, program_override, report):
     """Loads and reports; returns (manifest, program) or (None, None)."""
     try:
@@ -231,10 +366,37 @@ def check_manifest(folder, program_override, report):
         report.error("plugin.json: %s" % error)
         return None, None
     report.ok("plugin.json: %s %s, %s%s" % (
-        manifest["name"], manifest["version"], " + ".join(manifest["capabilities"]),
-        ", combine " + manifest["combine"] if "rank" in manifest["capabilities"] else ""))
+        manifest["name"], manifest["version"], " + ".join(manifest["declared"]),
+        ", generate" if manifest["generate"] else ""))
+    data = manifest["data"]
+    if "voice" in manifest:
+        voice = manifest["voice"]
+        report.note('voice: mode "%s" (%s); answer within min(180 s, %d ms + %.2f x the audio\'s '
+                    'length), recordings up to %d s' % (
+                        voice["mode"], "one voice.recognize with the whole recording"
+                        if voice["mode"] == "final" else "voice.begin / audio / partial / end",
+                        voice["timeout_ms"], voice["rtf"], voice["max_seconds"]))
+        if isinstance(data.get("voice"), dict) and "streaming" in data["voice"]:
+            report.warn('voice: "streaming" is not read: "mode" ("final" or "stream") decides')
+    if "translate" in manifest:
+        translate = manifest["translate"]
+        report.note("translate: %s -> %s; pages of up to %d items, each due %d ms after it is sent%s. "
+                    "Settings also offers targets whose language pack is installed and the host does not "
+                    "filter by these lists: answer null for a pair you do not handle" % (
+                        "/".join(translate["sources"]), "/".join(translate["targets"]), MAX_TRANSLATE_ITEMS,
+                        max(translate["timeout_ms"], MIN_TRANSLATE_TIMEOUT * 1000),
+                        "; cloud" if translate["cloud"] else ""))
+    for name in ("translate", "voice"):
+        if name not in manifest["capabilities"] and name in data:
+            report.warn('"%s" is ignored: "%s" is not in "capabilities"' % (name, name))
+    if manifest["combine"] == "add":
+        report.warn('combine: "add" is treated as "replace" since v2 (the built-in model does not '
+                    'run for a scenario a plugin serves, so there are no built-in scores to add); '
+                    'remove it or write "replace"')
+    if manifest["generate"] and "compose" not in manifest["capabilities"]:
+        report.warn('"generate" only matters for "compose", which is not in "capabilities"')
     known = {"protocol", "name", "version", "description", "command", "capabilities", "combine",
-             "env", "$schema"}
+             "generate", "env", "$schema", "voice", "translate"}
     for key in manifest["data"]:
         if key not in known:
             report.warn('plugin.json: "%s" is not a key the host knows (ignored)' % key)
@@ -251,10 +413,9 @@ def check_manifest(folder, program_override, report):
         if "\\windowsapps\\" in program.lower():
             report.warn("this is a Microsoft Store alias: if the plugin does not start, name a "
                         "python.exe by its full path")
-    shown = _utf16_units(command_line(program, manifest["command"])) + sum(
-        6 + _utf16_units(name) + _utf16_units(value) for name, value in manifest["env"].items())
+    shown = shown_units(manifest["command"], manifest["env"], program)
     if shown > MOST_SHOWN_COMMAND:
-        report.error("the command and environment are too long to be shown whole (%d characters, "
+        report.error("the command and environment are too long to show whole (%d characters, "
                      "%d at most): Settings will not let the user confirm it"
                      % (shown, MOST_SHOWN_COMMAND))
     return manifest, program
@@ -304,8 +465,21 @@ def _kill_on_close_job(process):
     return lambda: kernel.CloseHandle(job)
 
 
-def parse_line(line):
-    """A line of the plugin's output as the host reads it: (message or None, had NaN)."""
+def _has_surrogate(value):
+    """A lone surrogate in a decoded JSON value: Python's json keeps a lone surrogate escape as it is."""
+    if isinstance(value, str):
+        return any(0xD800 <= ord(c) <= 0xDFFF for c in value)
+    if isinstance(value, dict):
+        return any(_has_surrogate(k) or _has_surrogate(v) for k, v in value.items())
+    if isinstance(value, list):
+        return any(_has_surrogate(v) for v in value)
+    return False
+
+
+def parse_line(line, errors="strict"):
+    """A line of the plugin's output as the host reads it: (message or None, had NaN).
+    errors="replace": an invalid byte reads as U+FFFD (to learn which request a line that is not valid
+    UTF-8 answers)."""
     depth, in_string, escaped = 0, False, False
     for c in line:
         if in_string:
@@ -324,8 +498,24 @@ def parse_line(line):
         elif c == 0x22:
             in_string = True
     constants = []
+
+    def number(text):
+        # As the host (plugin_host.cc, number_overflows): out of a double's range is null, that one
+        # value only; the rest of the answer counts.
+        value = float(text)
+        if math.isinf(value):
+            constants.append(text)
+            return None
+        return value
+
+    def whole(text):
+        if len(text) > 308 and math.isinf(float(text)):
+            constants.append(text)
+            return None
+        return int(text)
+
     try:
-        message = json.loads(line.decode("utf-8"), parse_float=_finite,
+        message = json.loads(line.decode("utf-8", errors), parse_float=number, parse_int=whole,
                              parse_constant=lambda name: constants.append(name))
     except (ValueError, RecursionError):
         return None, False
@@ -334,8 +524,14 @@ def parse_line(line):
 
 class PluginProcess:
     def __init__(self, manifest, program):
+        # Where it may write, as the host's <local data>\zhiyi\plugin-data\<id>; never its own folder.
+        self.data_dir = tempfile.mkdtemp(prefix="zhiyi-plugin-data-")
         env = {name.upper(): value for name, value in os.environ.items()}
-        env.update({"PYTHONUTF8": "1", "PYTHONUNBUFFERED": "1"})
+        # As the host with a data folder: Python's bytecode cache goes there (written at the first start),
+        # never into the plugin's folder; no PYTHONDONTWRITEBYTECODE (with the prefix set, Python would
+        # then compile every module, the standard library's too, at every start).
+        env.update({"PYTHONUTF8": "1", "PYTHONUNBUFFERED": "1",
+                    "PYTHONPYCACHEPREFIX": os.path.join(self.data_dir, "pycache")})
         for name, value in manifest["env"].items():
             env[name.upper()] = value
         flags = 0
@@ -348,8 +544,11 @@ class PluginProcess:
         self.close_job = _kill_on_close_job(self.process)
         self.replies = queue.Queue()
         self.junk = []         # output lines that are not messages
-        self.ignored = 0       # notifications and the like
+        self.ignored = 0       # messages the host ignores
+        self.voice = "voice" in manifest["capabilities"]
+        self.notifications = []  # (method, params, bytes) of voice.partial / voice.progress
         self.had_nan = False
+        self.not_utf8 = 0      # answers that are not valid UTF-8 (an invalid byte, a lone surrogate)
         self.fault = None      # an over-long line: the host ends the process
         self.errors = bytearray()
         self.next_id = 0
@@ -388,12 +587,30 @@ class PluginProcess:
 
     def _message(self, line):
         message, had_nan = parse_line(line)
+        bad = message is not None and _has_surrogate(message)
+        if message is None:
+            # Not valid UTF-8? The host learns which request it answers, fails that answer at once
+            # and sends the request again (at most twice). Here it counts as an error and is used.
+            message, had_nan = parse_line(line, "replace")
+            bad = message is not None
         self.had_nan = self.had_nan or had_nan
         if message is None:
             self.junk.append(line[:120])
-        elif "method" in message or type(message.get("id")) is not int:
+        elif "method" in message:
+            # Of a plugin's messages with a method the host takes only voice.partial and voice.progress
+            # notifications of a plugin granted voice (plugin_host.cc, take_notification).
+            if (self.voice and "id" not in message
+                    and message.get("method") in ("voice.partial", "voice.progress")):
+                params = message.get("params")
+                self.notifications.append((message["method"], params if isinstance(params, dict) else {},
+                                           len(line)))
+            else:
+                self.ignored += 1
+        elif type(message.get("id")) is not int:
             self.ignored += 1
         else:
+            if bad:
+                self.not_utf8 += 1
             self.replies.put(message)
 
     def _read_errors(self):
@@ -451,10 +668,13 @@ class PluginProcess:
         reply = self.wait([request], timeout)[request]
         return reply, (time.perf_counter() - started) * 1000.0
 
-    def initialize(self, capabilities, timeout):
-        reply, ms = self.call("initialize", {
-            "protocol": PROTOCOL, "client": {"name": "zhiyi", "version": "check"},
-            "capabilities": capabilities}, timeout)
+    def initialize(self, manifest, timeout):
+        reply, ms = self.call("initialize", initialize_params(manifest, self.data_dir), timeout)
+        error = reply.get("error")
+        if isinstance(error, dict) and error.get("code") == MODE_MISMATCH:
+            raise RuntimeError('"initialize" was answered with error %d: the plugin is written for the other '
+                               'voice mode than plugin.json\'s "voice.mode" ("%s"); the host cannot run it'
+                               % (MODE_MISMATCH, manifest["voice"]["mode"]))
         result = reply.get("result")
         if not isinstance(result, dict) or result.get("protocol") != PROTOCOL:
             raise RuntimeError('"initialize" was not answered with {"protocol": 0}: %s'
@@ -481,11 +701,27 @@ class PluginProcess:
         self.process.wait()
         for thread in self.threads:
             thread.join(1.0)
+        shutil.rmtree(self.data_dir, ignore_errors=True)
         return left
 
     def log_tail(self, lines=15):
         text = self.errors.decode("utf-8", "replace").rstrip()
         return text.splitlines()[-lines:]
+
+
+def initialize_params(manifest, data_dir):
+    """initialize's params as the host sends them (plugin_host.cc, start_plugin): the granted
+    capabilities (never none), "features" with translate or voice, "voice_mode" with voice."""
+    capabilities = list(manifest["capabilities"])
+    if not capabilities:
+        raise RuntimeError("plugin.json lists no capability to grant; the host would not start it")
+    params = {"protocol": PROTOCOL, "client": {"name": "zhiyi", "version": "check"},
+              "capabilities": capabilities, "data_dir": data_dir}
+    if "translate" in capabilities or "voice" in capabilities:
+        params["features"] = ["cancel", "voice.progress"]
+    if "voice" in capabilities:
+        params["voice_mode"] = manifest["voice"]["mode"]
+    return params
 
 
 # --- answers, as server/src/plugin_host.cc and engine/src/plugin_rank.cc use them -------------
@@ -494,16 +730,40 @@ def last_chars(text, count):
     return text[-count:] if count > 0 else ""
 
 
+def refused_char(c):
+    """A character the host refuses in a word or a sentence (server/src/plugin_text.cc): C0 and C1
+    controls, DEL, U+2028/2029 and the bidirectional controls."""
+    o = ord(c)
+    return (o < 0x20 or 0x7F <= o <= 0x9F or o in (0x2028, 0x2029, 0x061C, 0x200E, 0x200F)
+            or 0x202A <= o <= 0x202E or 0x2066 <= o <= 0x2069)
+
+
+def invisible_char(c):
+    """A character that shows nothing: text made only of these is blank (plugin_text.cc)."""
+    o = ord(c)
+    return (o in (0x20, 0xA0, 0xAD, 0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180E, 0x202F, 0x205F,
+                  0x3000, 0x3164, 0xFEFF, 0xFFA0)
+            or 0x2000 <= o <= 0x200F or 0x2060 <= o <= 0x206F or 0xFE00 <= o <= 0xFE0F
+            or 0xFFF9 <= o <= 0xFFFB or 0xE0000 <= o <= 0xE01EF)
+
+
+def text_problem(text):
+    """Why the host refuses `text` as a word or sentence by its characters, or None."""
+    if any(refused_char(c) for c in text):
+        return "has a control or bidirectional character"
+    if all(invisible_char(c) for c in text):
+        return "blank"
+    return None
+
+
 def word_problem(word):
     if not isinstance(word, str):
         return "not a string"
-    if not word or all(c in " 　" for c in word):
+    if not word:
         return "blank"
     if _utf16_units(word) > MAX_WORD_UNITS:
         return "over 32 UTF-16 units"
-    if any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F or c in "  " for c in word):
-        return "has a control character"
-    return None
+    return text_problem(word)
 
 
 def read_words(result, count):
@@ -520,7 +780,7 @@ def read_words(result, count):
                 dropped.append((item, 'no "text"'))
                 continue
             text = item["text"]
-            if "p" in item:
+            if item.get("p") is not None:  # "p": null is the same as no "p"
                 p = item["p"]
                 if type(p) not in (int, float) or not p >= MIN_PROBABILITY:
                     dropped.append((text, "p is not a number of at least %g" % MIN_PROBABILITY))
@@ -549,42 +809,155 @@ def read_scores(result, size):
     return scores, None
 
 
-def pick(scores, combine):
-    """The candidate that goes first, as the engine picks it without built-in scores."""
-    values = {i: float(score) for i, score in enumerate(scores) if score is not None}
-    if not values:
-        return None
-    if combine == "add":
-        highest = max(values.values())
-        total = math.log(sum(math.exp(v - highest) for v in values.values()))
-        values = {i: -math.log(i + 1) + (v - highest) - total for i, v in values.items()}
+def pick(scores):
+    """The candidate that goes first: the highest score, the earlier one on a tie; None when no
+    candidate has a score. (The built-in model does not run for a scenario a plugin serves, so
+    there is nothing to add to, whatever "combine" says.)"""
     best = None
-    for i in sorted(values):
-        if best is None or values[i] > values[best]:
+    for i, score in enumerate(scores):
+        if score is not None and (best is None or float(score) > float(scores[best])):
             best = i
     return best
 
 
-def rank_params(case, context_chars):
-    candidates = [item if isinstance(item, dict) else {"text": item, "kind": "word"}
+def _number(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def sentence_problem(text, score):
+    if not isinstance(text, str):
+        return 'no string "text"'
+    if not _number(score):
+        return '"score" is not a finite number'
+    if not 1 <= len(text) <= MAX_SENTENCE_CHARS:
+        return "%d characters (1 to %d are taken)" % (len(text), MAX_SENTENCE_CHARS)
+    return text_problem(text)
+
+
+def read_sentences(items):
+    """([(text, score)] the host keeps, [(dropped item, why)]): at most 16 are read."""
+    if not isinstance(items, list):
+        return [], [(items, '"sentences" is not a list')]
+    sentences, dropped, seen = [], [], set()
+    for item in items[:MAX_SENTENCES]:
+        text = item.get("text") if isinstance(item, dict) else None
+        score = item.get("score") if isinstance(item, dict) else None
+        problem = "not an object" if not isinstance(item, dict) else sentence_problem(text, score)
+        if problem is None and text in seen:
+            problem = "repeated"
+        if problem:
+            dropped.append((text if isinstance(text, str) else item, problem))
+        else:
+            seen.add(text)
+            sentences.append((text, float(score)))
+    return sentences, dropped
+
+
+class ComposeAnswer:
+    """A compose answer as the host reads it."""
+
+    def __init__(self):
+        self.scores = None          # one per hint, or None (absent or unusable)
+        self.scores_problem = None  # why "scores" is ignored
+        self.sentences = []         # [(text, score)] written by the plugin
+        self.dropped = []           # [(item, why)]
+        self.unusable = None        # the whole result is not an object
+        self.more_than_read = 0     # items of "sentences" beyond the 16 that are read
+
+
+def read_compose(result, size):
+    answer = ComposeAnswer()
+    if result is None:
+        return answer
+    if not isinstance(result, dict):
+        answer.unusable = "the result is neither null nor an object"
+        return answer
+    if "scores" in result:
+        answer.scores, answer.scores_problem = read_scores(result, size)
+    if "sentences" in result:
+        answer.sentences, answer.dropped = read_sentences(result["sentences"])
+        if isinstance(result["sentences"], list):
+            answer.more_than_read = max(len(result["sentences"]) - MAX_SENTENCES, 0)
+    return answer
+
+
+def compose_first(answer, texts):
+    """(text, written by the plugin) of the entry that goes first, or None for no opinion: hints
+    and sentences are ordered by score together; on a tie a hint, then the plugin's order. A
+    sentence equal to a hint is that hint (its score counts only when the hint has none)."""
+    scored = []
+    hints = {}
+    for i, text in enumerate(texts):
+        score = answer.scores[i] if answer.scores else None
+        hints.setdefault(text, i)
+        scored.append([score, text, False])
+    for text, score in answer.sentences:
+        if text in hints:
+            entry = scored[hints[text]]
+            if entry[0] is None:
+                entry[0] = score
+        else:
+            scored.append([score, text, True])
+    best = None
+    for entry in scored:
+        if entry[0] is not None and (best is None or entry[0] > best[0]):
+            best = entry
+    return None if best is None else (best[1], best[2])
+
+
+def rank_params(case, context_chars, kind="word"):
+    """The params of a rank request (kind "word") or a compose request (kind "sentence"). English
+    word completion (scheme "english") has no "pinyin" member: exactly
+    {"scheme", "input", "context", "candidates"}. The context is cut to the role's number
+    (`context_chars`; a case may set its own "context_chars")."""
+    candidates = [item if isinstance(item, dict) else {"text": item, "kind": kind}
                   for item in case["candidates"]]
+    context = last_chars(case.get("context", ""), case.get("context_chars", context_chars))
+    if case.get("scheme") == "english":
+        return {"scheme": "english", "input": case.get("input", ""), "context": context,
+                "candidates": candidates}
     return {"scheme": case.get("scheme", "pinyin"), "input": case.get("input", ""),
-            "pinyin": case.get("pinyin", ""), "candidates": candidates,
-            "context": last_chars(case.get("context", ""), context_chars)}
+            "pinyin": case.get("pinyin", ""), "candidates": candidates, "context": context}
+
+
+def english_order(scores):
+    """The order the host puts English completions in: every candidate with a score in front,
+    best first (a tie keeps the listed order), the others behind them in their listed order.
+    [] when no candidate has a score (no opinion: the word-frequency order stays)."""
+    scored = [i for i, score in enumerate(scores) if score is not None]
+    if not scored:
+        return []
+    scored.sort(key=lambda i: -float(scores[i]))  # sort is stable
+    return scored + [i for i, score in enumerate(scores) if score is None]
 
 
 # --- check ---------------------------------------------------------------------------------
 
+def longest_context():
+    """1024 characters: what the host sends with a row's Context number at its most."""
+    text = "今天的会议讨论了下个季度的计划，大家都提出了自己的想法。" * 37 + "我们"
+    return text[-MAX_CONTEXT_CHARS:]
+
+
 def next_cases():
+    """(name, params, context characters or None for the next-words number)."""
     return [
-        ("Chinese", {"lang": "zh", "count": 5, "context": "今天天气"}),
-        ("English", {"lang": "en", "count": 5, "context": "Thank you for "}),
-        ("no context", {"lang": "zh", "count": 5, "context": ""}),
+        ("Chinese", {"lang": "zh", "count": 5, "context": "今天天气"}, None),
+        ("English", {"lang": "en", "count": 5, "context": "Thank you for "}, None),
+        ("no context", {"lang": "zh", "count": 5, "context": ""}, None),
         ("line breaks, quotes, emoji", {"lang": "zh", "count": 5,
-                                        "context": "第一行\n“引号” \\ {\"a\"} \U0001F600\U00020000\n"}),
-        ("one word wanted", {"lang": "zh", "count": 1, "context": "我们一起去"}),
-        ("256 characters", {"lang": "zh", "count": 10, "context": "好的，" * 85 + "好"}),
+                                        "context": "第一行\n“引号” \\ {\"a\"} \U0001F600\U00020000\n"}, None),
+        ("one word wanted", {"lang": "zh", "count": 1, "context": "我们一起去"}, None),
+        ("256 characters", {"lang": "zh", "count": 10, "context": "好的，" * 85 + "好"}, None),
+        ("the longest context (1024 characters, the row set to 1024)",
+         {"lang": "zh", "count": 5, "context": longest_context()}, MAX_CONTEXT_CHARS),
     ]
+
+
+def next_params(params, chars):
+    out = dict(params)
+    out["context"] = last_chars(params["context"], chars)
+    return out
 
 
 def rank_cases():
@@ -594,8 +967,8 @@ def rank_cases():
                         "candidates": ["公司", "公式", "攻势"]}),
         ("no context", {"input": "shiyan", "pinyin": "shi'yan", "context": "",
                         "candidates": ["实验", "誓言"]}),
-        ("a composed sentence", {"input": "womenzoulema", "pinyin": "wo'men'zou'le'ma",
-                                 "context": "", "candidates": [
+        ("a sentence kind (older hosts sent one)", {"input": "womenzoulema",
+                                 "pinyin": "wo'men'zou'le'ma", "context": "", "candidates": [
                                      {"text": "我们走了吗", "kind": "sentence"},
                                      {"text": "我们", "kind": "word"}]}),
         ("initials, ten candidates", {"input": "nh", "pinyin": "ni'hao", "context": "他说：",
@@ -605,7 +978,387 @@ def rank_cases():
         ("line breaks and emoji", {"input": "haode", "pinyin": "hao'de",
                                    "context": "行一\r\n行二 \U0001F600\r\n",
                                    "candidates": ["好的", "好得"]}),
+        # English word completion: a plugin that has nothing to say about it answers null.
+        ("English completion", {"scheme": "english", "input": "th", "context": "Thank you for ",
+                                "candidates": ["the", "this", "that", "them", "there", "then"]}),
+        ("English, two candidates, no context", {"scheme": "english", "input": "he", "context": "",
+                                                 "candidates": ["her", "help"]}),
+        ("English, line breaks and emoji", {"scheme": "english", "input": "wor",
+                                            "context": "line one\r\nline two \U0001F600\r\n",
+                                            "candidates": ["work", "world", "word", "worry"]}),
+        ("the longest context (1024 characters, the row set to 1024)", {
+            "input": "jihua", "pinyin": "ji'hua", "context": longest_context(),
+            "context_chars": MAX_CONTEXT_CHARS, "candidates": ["计划", "几画", "记话"]}),
     ]
+
+
+def compose_params(case, context_chars):
+    return rank_params(case, context_chars, "sentence")
+
+
+def compose_cases(generate=True):
+    """What the host sends for composition: whole sentences, all "sentence" (made up here): the
+    default composer's, no model scored them. A plugin that writes sentences (`generate`) is also
+    asked with a single one; the others are not."""
+    sixteen = ["今天天气很好", "今天天气很号", "今天天汽很好", "今天田气很好", "今天天气狠好", "今天天器很好",
+               "金天天气很好", "今天添气很好", "今添天气很好", "今天天启很好", "今天天气很郝", "今天天气很浩",
+               "今天天契很好", "今天天弃很好", "今天天泣很好", "今天天砌很好"]
+    cases = [
+        ("homophone sentences", {"input": "jintiantianqihenhao",
+                                 "pinyin": "jin'tian'tian'qi'hen'hao", "context": "周末出门前看了看窗外，",
+                                 "candidates": sixteen[:3]}),
+        ("no context, two sentences", {"input": "womenzoulema", "pinyin": "wo'men'zou'le'ma",
+                                       "context": "", "candidates": ["我们走了吗", "我们奏了吗"]}),
+        ("hints with a wrong character", {"input": "jintiantianqihenhao",
+                                          "pinyin": "jin'tian'tian'qi'hen'hao",
+                                          "context": "今天天气很好，我们出去玩吧",
+                                          "candidates": ["今天天汽很好", "金天添器很号"]}),
+        ("sixteen sentences", {"input": "jintiantianqihenhao",
+                               "pinyin": "jin'tian'tian'qi'hen'hao", "context": "", "candidates": sixteen}),
+        ("line breaks and emoji", {"input": "mingtianqugongyuan", "pinyin": "ming'tian'qu'gong'yuan",
+                                   "context": "行一\r\n行二 \U0001F600\r\n",
+                                   "candidates": ["明天去公园", "明天去公元", "名天去公园"]}),
+        ("the longest context (1024 characters, the row set to 1024)", {
+            "input": "xiageyuezaikaihui", "pinyin": "xia'ge'yue'zai'kai'hui", "context": longest_context(),
+            "context_chars": MAX_CONTEXT_CHARS, "candidates": ["下个月再开会", "下个月在开会"]}),
+    ]
+    if generate:
+        cases.append(("one sentence (a generator is asked with one)", {
+            "input": "jintiantianqihenhao", "pinyin": "jin'tian'tian'qi'hen'hao",
+            "context": "", "candidates": ["今天天气很好"]}))
+    return cases
+
+
+TRANSLATE_WORDS = {"zh": ["很好", "天气", "学习", "电脑", "朋友", "明天", "喜欢", "问题"],
+                   "en": ["weather", "computer", "friend", "good", "learn", "tomorrow", "like", "question"]}
+
+
+def translate_pairs(options):
+    """(source, target) pairs plugin.json lists, a target other than its source first."""
+    pairs = [(source, target) for source in options["sources"] for target in options["targets"]
+             if target != source]
+    return pairs or [(options["sources"][0], options["targets"][0])]
+
+
+def translate_items(pairs, count):
+    items = []
+    while len(items) < count:
+        for source, target in pairs:
+            words = TRANSLATE_WORDS[source]
+            items.append({"text": words[len(items) // len(pairs) % len(words)], "source": source,
+                          "target": target})
+            if len(items) >= count:
+                break
+    return items
+
+
+def translate_cases(options):
+    """(name, params, context characters or None for the translation number, unlisted target)."""
+    pairs = translate_pairs(options)
+    cases = [
+        ("a page", {"context": "今天天气", "items": translate_items(pairs, min(len(pairs) * 2, 8))},
+         None, False),
+        ("one item, no context", {"context": "", "items": translate_items(pairs, 1)}, None, False),
+        ("a full page (%d items)" % MAX_TRANSLATE_ITEMS,
+         {"context": "我们明天一起去图书馆学习，" * 12, "items": translate_items(pairs, MAX_TRANSLATE_ITEMS)},
+         None, False),
+        ("line breaks in the context", {"context": "第一行\r\n第二行\r“引号” \U0001F600",
+                                        "items": translate_items(pairs, 2)}, None, False),
+        ("the longest context (1024 characters, the row set to 1024)",
+         {"context": longest_context(), "items": translate_items(pairs, 2)}, MAX_CONTEXT_CHARS, False),
+    ]
+    unlisted = [target for target in TRANSLATE_TARGETS
+                if target not in options["targets"] and target != options["sources"][0]]
+    if unlisted:
+        source = options["sources"][0]
+        cases.append(("a target plugin.json does not list (%s; Settings offers it when its language pack "
+                      "is installed)" % unlisted[0],
+                      {"context": "", "items": [{"text": TRANSLATE_WORDS[source][0], "source": source,
+                                                 "target": unlisted[0]}]}, None, True))
+    return cases
+
+
+def fold_text(text):
+    """A plugin's text as the host folds it (plugin_text.cc, fold_plugin_text): control characters
+    and U+2028/2029 become spaces, bidirectional controls go, spaces are merged and trimmed."""
+    out = []
+    for c in text:
+        o = ord(c)
+        if o < 0x20 or o in (0x2028, 0x2029) or 0x7F <= o <= 0x9F:
+            c = " "
+        elif refused_char(c):
+            continue
+        if c == " " and (not out or out[-1] == " "):
+            continue
+        out.append(c)
+    folded = "".join(out).strip()
+    return folded if any(not invisible_char(c) for c in folded) else ""
+
+
+def cut_bytes(text, limit):
+    data = text.encode("utf-8", "replace")
+    return text if len(data) <= limit else data[:limit].decode("utf-8", "ignore")
+
+
+def read_gloss(item, notes):
+    """The text of one gloss (a string or {text, pos?}) as the host keeps it, "" for none."""
+    text = item
+    if isinstance(item, dict):
+        text = item.get("text")
+        pos = item.get("pos")
+        if pos is not None and not isinstance(pos, list):
+            notes.add('"pos" is not a list (ignored)')
+        elif isinstance(pos, list):
+            tagged = [entry for entry in pos if isinstance(entry, dict) and isinstance(entry.get("tag"), str)]
+            if len(tagged) < len(pos):
+                notes.add('a "pos" entry without a string "tag" is skipped')
+            if len(tagged) > MAX_POS_TAGS:
+                notes.add("only the first %d pos tags are read" % MAX_POS_TAGS)
+            for entry in tagged[:MAX_POS_TAGS]:
+                p = entry.get("p")
+                if p is not None and (type(p) not in (int, float) or not 0 <= p <= 1):
+                    notes.add('a pos "p" outside 0..1 is clamped (a non-number counts 0)')
+    if not isinstance(text, str):
+        notes.add('an object without a string "text" counts as no translation')
+        return ""
+    folded = fold_text(text)
+    if text and not folded:
+        notes.add("a text that folds to nothing counts as no translation")
+    if len(folded.encode("utf-8", "replace")) > MAX_SENSE_BYTES:
+        notes.add("a gloss over %d bytes is cut" % MAX_SENSE_BYTES)
+    return cut_bytes(folded, MAX_SENSE_BYTES)
+
+
+def read_translations(result, size):
+    """([gloss text or None per item], why the page fails, notes), as plugin_host.cc reads it."""
+    notes = set()
+    if not isinstance(result, dict) or not isinstance(result.get("translations"), list):
+        return None, 'the result is not {"translations": [...]}', notes
+    items = result["translations"]
+    if len(items) != size:
+        return None, "%d translations for %d items" % (len(items), size), notes
+    out = []
+    for item in items:
+        if item is not None and not isinstance(item, (str, dict)):
+            return None, "an entry is neither a string, an object nor null", notes
+        if item is None:
+            out.append(None)
+            continue
+        text = read_gloss(item, notes)
+        if isinstance(item, dict):
+            alternatives = item.get("alternatives")
+            if isinstance(alternatives, list):
+                if len(alternatives) > MAX_ALTERNATIVES:
+                    notes.add("only the first %d alternatives are read" % MAX_ALTERNATIVES)
+                for alternative in alternatives[:MAX_ALTERNATIVES]:
+                    if isinstance(alternative, (str, dict)):
+                        read_gloss(alternative, notes)
+        out.append(text or None)
+    return out, None, notes
+
+
+def show_translate(report, name, params, reply, ms, due, unlisted):
+    label = "translate, " + name
+    if reply.get("error") is not None:
+        if unlisted:
+            code = reply["error"].get("code") if isinstance(reply["error"], dict) else None
+            return report.warn("%s: error %s: answer null for a target you do not handle (an error fails "
+                               "the page, and 3 failed pages in a row pause translate for 60 s)" % (label, code))
+        return show_error(report, label, reply["error"])
+    glosses, problem, notes = read_translations(reply.get("result"), len(params["items"]))
+    if problem:
+        return report.error("%s: %s: the whole page fails (not \"no translation\")" % (label, problem))
+    if ms > due * 1000:
+        report.error("%s: answered after %.0f ms, past translate.timeout_ms (%.0f ms): the host cancels it "
+                     "and the page fails" % (label, ms, due * 1000))
+    shown = ["%s -> %s" % (item["text"], gloss) for item, gloss in zip(params["items"], glosses) if gloss]
+    report.ok("%s: %d of %d translated%s  %.0f ms" % (
+        label, len(shown), len(glosses), (": " + " | ".join(shown[:4]) + (" ..." if len(shown) > 4 else ""))
+        if shown else "", ms))
+    for note in sorted(notes):
+        report.note("%s: %s" % (label, note))
+
+
+def check_cancelled(report, plugin, label, method, params, cancel):
+    """Sends a request and at once the cancel the host would send; it must still be answered once."""
+    request = plugin.send(method, params)
+    plugin.send(cancel[0], cancel[1](request), notify=True)
+    started = time.perf_counter()
+    try:
+        reply = plugin.wait([request], CANCEL_GRACE)[request]
+    except RuntimeError as error:
+        raise RuntimeError("%s: %s; a cancelled request must still be answered once within %g s (-32800 at "
+                           "once is fine), or the host restarts the plugin" % (label, error, CANCEL_GRACE))
+    error = reply.get("error")
+    how = "error %s" % error.get("code") if isinstance(error, dict) else "a result"
+    report.ok("%s: answered with %s  %.0f ms" % (label, how, (time.perf_counter() - started) * 1000.0))
+    return reply
+
+
+def pcm_text(samples, seconds):
+    """`seconds` of 16 kHz s16le audio, base64 (a quiet 440 Hz tone when `samples` is "tone")."""
+    count = int(SAMPLE_RATE * seconds)
+    if samples == "tone":
+        data = bytearray()
+        for i in range(count):
+            value = int(1000 * math.sin(2 * math.pi * 440 * i / SAMPLE_RATE))
+            data += value.to_bytes(2, "little", signed=True)
+        return base64.b64encode(bytes(data)).decode("ascii"), count
+    return base64.b64encode(bytes(count * 2)).decode("ascii"), count
+
+
+def voice_language(options):
+    for code in ("zh", "auto"):
+        if code in options["languages"]:
+            return code
+    return options["languages"][0]
+
+
+def voice_due(options, seconds):
+    """Seconds the host gives the final answer: min(180 s, timeout_ms + rtf x the audio's length)."""
+    return min(VOICE_BUDGET_MAX, options["timeout_ms"] / 1000.0 + options["rtf"] * seconds)
+
+
+def recognize_params(options, audio, seconds, reason):
+    pcm, count = pcm_text(audio, seconds)
+    params = {"language": voice_language(options)}
+    if options["itn"]:
+        params["itn"] = False
+    params.update({"sample_rate": SAMPLE_RATE, "channels": 1, "format": "s16le", "samples": count,
+                   "reason": reason, "pcm": pcm})
+    return params
+
+
+def show_voice(report, label, reply, ms, due):
+    """The answer to voice.recognize or voice.end: {"text": string | null}, null, or an error."""
+    error = reply.get("error")
+    if error is not None:
+        code = error.get("code") if isinstance(error, dict) else None
+        if code == NO_SPEECH:
+            return report.ok("%s: no speech (%d)  %.0f ms" % (label, NO_SPEECH, ms))
+        return show_error(report, label, error)
+    result = reply.get("result")
+    if result is not None and (not isinstance(result, dict)
+                               or ("text" in result and not isinstance(result["text"], (str, type(None))))):
+        return report.error('%s: the answer is not {"text": string or null} or null: the host counts it as '
+                            'a failure' % label)
+    if ms > due * 1000:
+        report.error("%s: answered after %.0f ms, past its deadline (%.0f ms): the host cancels it"
+                     % (label, ms, due * 1000))
+    text = result.get("text") if isinstance(result, dict) else None
+    if not isinstance(text, str):
+        return report.ok("%s: nothing to say (null)  %.0f ms" % (label, ms))
+    folded = fold_text(text)
+    report.ok("%s: %r  %.0f ms" % (label, cut_bytes(folded, 80), ms))
+    if len(folded.encode("utf-8", "replace")) > MAX_VOICE_TEXT:
+        report.warn("%s: the text is over %d bytes: the host cuts it" % (label, MAX_VOICE_TEXT))
+
+
+def check_final(report, plugin, options, timeout):
+    """voice.mode "final": one voice.recognize with the whole recording."""
+    for name, audio, seconds, reason in (("1 s of silence", "silence", 1.0, "user"),
+                                         ("2 s of a quiet tone, auto-stop", "tone", 2.0, "pause")):
+        params = recognize_params(options, audio, seconds, reason)
+        reply, ms = plugin.call("voice.recognize", params, timeout)
+        show_voice(report, "voice.recognize, " + name, reply, ms, voice_due(options, seconds))
+    check_cancelled(report, plugin, "voice.recognize, cancelled at once", "voice.recognize",
+                    recognize_params(options, "silence", 1.0, "user"),
+                    ("cancel", lambda request: {"id": request}))
+
+
+def stream_audio(plugin, session, count, start=0):
+    """voice.audio packets of silence for `session` from sample `start`, as the host writes them
+    (3 x 512 samples, the last may be shorter); returns the samples sent."""
+    offset, end = start, start + count
+    while offset < end:
+        size = min(STREAM_PACKET, end - offset)
+        plugin.send("voice.audio", {"session": session, "seq": offset // STREAM_PACKET, "offset": offset,
+                                    "speaking": False,
+                                    "pcm": base64.b64encode(bytes(size * 2)).decode("ascii")}, notify=True)
+        offset += size
+    return count
+
+
+def begin_params(options, session):
+    params = {"session": session, "language": voice_language(options)}
+    if options["itn"]:
+        params["itn"] = False
+    params.update({"sample_rate": SAMPLE_RATE, "channels": 1, "format": "s16le",
+                   "max_seconds": options["max_seconds"]})
+    return params
+
+
+def stream_begin(plugin, options, session):
+    """voice.begin; the host writes the audio after it at once, before the answer comes."""
+    return plugin.send("voice.begin", begin_params(options, session))
+
+
+def wait_begin(report, plugin, options, request, label, timeout):
+    started = time.perf_counter()
+    reply = plugin.wait([request], timeout)[request]
+    ms = (time.perf_counter() - started) * 1000.0
+    if reply.get("error") is not None:
+        show_error(report, label, reply["error"])
+        return False
+    if ms > options["load_timeout_ms"]:
+        report.error("%s: answered after %.0f ms, past load_timeout_ms: keep voice.begin light (load the "
+                     "model in setup())" % (label, ms))
+    else:
+        report.ok("%s: ready  %.0f ms" % (label, ms))
+    return True
+
+
+def check_stream(report, plugin, options, timeout):
+    """voice.mode "stream": voice.begin, voice.audio packets, voice.end; then a cancelled session and
+    one with a stale packet of the cancelled one in its audio."""
+    seconds = 1.0
+    count = int(SAMPLE_RATE * seconds)
+    # 1. A whole session.
+    first = len(plugin.notifications)
+    request = stream_begin(plugin, options, "s1")
+    sent = stream_audio(plugin, "s1", count)
+    if wait_begin(report, plugin, options, request, "voice.begin, s1", timeout):
+        reply, ms = plugin.call("voice.end", {"session": "s1", "total_samples": sent, "reason": "user"}, timeout)
+        show_voice(report, "voice.end, s1 (1 s of silence)", reply, ms, voice_due(options, seconds))
+    show_partials(report, plugin.notifications[first:], "s1")
+    # 2. Cancelled: voice.cancel, no answer is due for it.
+    request = stream_begin(plugin, options, "s2")
+    stream_audio(plugin, "s2", STREAM_PACKET * 2)
+    if wait_begin(report, plugin, options, request, "voice.begin, s2", timeout):
+        plugin.send("voice.cancel", {"session": "s2"}, notify=True)
+        report.ok("voice.cancel, s2: sent")
+    # 3. The next session, with a late packet of s2 among its audio (to be dropped).
+    request = stream_begin(plugin, options, "s3")
+    half = STREAM_PACKET * 5  # whole packets, so the packets' seq stays in step with offset
+    sent = stream_audio(plugin, "s3", half)
+    stream_audio(plugin, "s2", STREAM_PACKET, start=STREAM_PACKET * 2)
+    sent += stream_audio(plugin, "s3", count - half, start=half)
+    if wait_begin(report, plugin, options, request, "voice.begin, s3", timeout):
+        reply, ms = plugin.call("voice.end", {"session": "s3", "total_samples": sent, "reason": "pause"}, timeout)
+        if reply.get("error") is not None:
+            report.error("voice.end, s3: error after a cancelled session (or with a stale packet of it among "
+                         "the audio): drop voice.audio of any session but the current one")
+        else:
+            show_voice(report, "voice.end, s3 (after a cancelled session)", reply, ms,
+                       voice_due(options, sent / SAMPLE_RATE))
+
+
+def show_partials(report, notifications, session):
+    partials = [(method, params, size) for method, params, size in notifications if method == "voice.partial"]
+    for method, params, size in notifications:
+        if size > MAX_NOTIFICATION:
+            report.error("%s: a line of %d bytes, over %d: the host drops it" % (method, size, MAX_NOTIFICATION))
+    bad = [params for _, params, _ in partials
+           if not isinstance(params.get("session"), str) or not isinstance(params.get("text"), str)]
+    if bad:
+        report.error('voice.partial: %d without a string "session" and "text": ignored' % len(bad))
+    other = [params for _, params, _ in partials if isinstance(params.get("session"), str)
+             and params["session"] != session]
+    if other:
+        report.warn("voice.partial: %d for another session than %s: the host ignores them" % (len(other), session))
+    if partials:
+        report.ok("voice.partial, %s: %d received (the host draws the newest at most every 100 ms)"
+                  % (session, len(partials)))
 
 
 def show_error(report, name, error):
@@ -621,7 +1374,8 @@ def show_next(report, name, params, reply, ms):
         return show_error(report, "next, " + name, reply["error"])
     result = reply.get("result")
     if result is None:
-        return report.ok("next, %s: no opinion (built-in words)  %.0f ms" % (name, ms))
+        return report.ok("next, %s: no opinion (no next words; there is no built-in "
+                         "fallback)  %.0f ms" % (name, ms))
     words, dropped = read_words(result, params["count"])
     if words is None:
         return report.error('next, %s: the result is not {"words": [...]}: treated as no opinion'
@@ -629,25 +1383,103 @@ def show_next(report, name, params, reply, ms):
     report.ok("next, %s: %s  %.0f ms" % (name, " | ".join(words) or "(no words shown)", ms))
     for item, why in dropped:
         report.warn("next, %s: %r is dropped: %s" % (name, item, why))
+    plain = sum(isinstance(item, str) for item in result["words"])
+    if plain and not getattr(report, "warned_plain_words", False):
+        report.warned_plain_words = True  # once for the whole check, not for every request
+        report.warn('next, %s: %d word(s) are plain strings: use {"text": ..., "p": ...} objects '
+                    '("p", a probability 0..1, may be left out); strings still work for now'
+                    % (name, plain))
     if len(result["words"]) > params["count"]:
         report.note("next, %s: only the first %d usable words are shown" % (name, params["count"]))
 
 
-def show_rank(report, name, params, reply, ms, combine):
+def show_rank(report, name, params, reply, ms):
+    """The result of a rank request."""
     if reply.get("error") is not None:
         return show_error(report, "rank, " + name, reply["error"])
     size = len(params["candidates"])
-    scores, problem = read_scores(reply.get("result"), size)
+    result = reply.get("result")
+    scores, problem = read_scores(result, size)
     if problem:
         return report.error("rank, %s: %s: treated as no opinion" % (name, problem))
-    best = None if scores is None else pick(scores, combine)
+    if isinstance(result, dict) and "sentences" in result:
+        report.note("rank, %s: \"sentences\" is ignored (word choice never makes new words)" % name)
+    if params["scheme"] == "english":
+        return show_english(report, name, params, scores, ms)
+    best = None if scores is None else pick(scores)
     if best is None:
-        return report.ok("rank, %s: no opinion (built-in order)  %.0f ms" % (name, ms))
+        return report.ok("rank, %s: no opinion (default order)  %.0f ms" % (name, ms))
     report.ok("rank, %s: first place: %s  %.0f ms" % (name, params["candidates"][best]["text"], ms))
     missing = sum(score is None for score in scores)
     if missing:
         report.note("rank, %s: %d of %d candidates have no score and cannot go first"
                     % (name, missing, size))
+
+
+def show_english(report, name, params, scores, ms):
+    """English word completion: every scored word goes in front in score order, the unscored
+    ones keep their order behind them; no scores = no opinion (word-frequency order)."""
+    order = [] if scores is None else english_order(scores)
+    if not order:
+        return report.ok("rank, %s: no opinion (word-frequency order; the built-in model is not "
+                         "a fallback)  %.0f ms" % (name, ms))
+    words = [params["candidates"][i]["text"] for i in order]
+    report.ok("rank, %s: %s  %.0f ms" % (name, " > ".join(words), ms))
+    missing = sum(score is None for score in scores)
+    if missing:
+        report.note("rank, %s: %d of %d words have no score and stay behind the scored ones"
+                    % (name, missing, len(scores)))
+
+
+def plain_syllables(params):
+    """The syllable count when the input is plain full pinyin (the pinyin spells the input), else None."""
+    pinyin = params.get("pinyin", "")
+    if pinyin and params["input"] == pinyin.replace("'", ""):
+        return len([part for part in pinyin.split("'") if part])
+    return None
+
+
+def show_compose(report, name, params, reply, ms, generate):
+    """The result of a compose request: scores for the hints and/or written sentences."""
+    if reply.get("error") is not None:
+        return show_error(report, "compose, " + name, reply["error"])
+    size = len(params["candidates"])
+    answer = read_compose(reply.get("result"), size)
+    label = "compose, " + name
+    if answer.unusable:
+        return report.error("%s: %s: treated as no opinion" % (label, answer.unusable))
+    if answer.scores_problem and not answer.sentences:
+        return report.error("%s: %s: treated as no opinion" % (label, answer.scores_problem))
+    if answer.scores_problem:
+        report.warn("%s: %s: the scores are ignored, the sentences still count"
+                    % (label, answer.scores_problem))
+    for item, why in answer.dropped:
+        report.warn("%s: sentence %r is dropped: %s" % (label, item, why))
+    if answer.more_than_read:
+        report.warn("%s: only the first %d sentences are read, %d more are ignored"
+                    % (label, MAX_SENTENCES, answer.more_than_read))
+    if answer.sentences and not generate:
+        report.warn('%s: the answer has sentences but plugin.json has no "generate": true '
+                    '(without it the plugin is asked only when the composer made two sentences or more)'
+                    % label)
+    syllables = plain_syllables(params)
+    if syllables is not None:
+        for text, _ in answer.sentences:
+            if len(text) != syllables:
+                report.warn("%s: %r has %d characters for %d syllables: Zhiyi drops a sentence that "
+                            "does not read as the typed pinyin" % (label, text, len(text), syllables))
+    texts = [candidate["text"] for candidate in params["candidates"]]
+    first = compose_first(answer, texts)
+    if first is None:
+        return report.ok("%s: no opinion (default order)  %.0f ms" % (label, ms))
+    report.ok("%s: first place: %s%s  %.0f ms" % (label, first[0], " (written)" if first[1] else "", ms))
+    note = "%d hint(s)" % size
+    if answer.sentences:
+        note += ", %d sentence(s) written (Zhiyi also checks their readings; this tool cannot)" % len(answer.sentences)
+    missing = sum(score is None for score in answer.scores or [])
+    if missing:
+        note += ", %d hint(s) without a score go after the scored ones" % missing
+    report.note("%s: %s" % (label, note))
 
 
 def show_log(plugin, wanted):
@@ -658,11 +1490,57 @@ def show_log(plugin, wanted):
             print("  " + line)
 
 
+def is_link(path):
+    """A symbolic link or a junction: the host refuses a plugin folder that holds one."""
+    return os.path.islink(path) or bool(getattr(os.path, "isjunction", lambda _: False)(path))
+
+
+def folder_files(folder):
+    """{relative path: (size, time written)} of every file the consent covers (all but __pycache__),
+    and the links found (never followed)."""
+    files, links = {}, []
+    for top, folders, names in os.walk(folder):
+        for name in list(folders):
+            if is_link(os.path.join(top, name)):
+                links.append(os.path.relpath(os.path.join(top, name), folder).replace(os.sep, "/"))
+        folders[:] = [name for name in folders
+                      if name != "__pycache__" and not is_link(os.path.join(top, name))]
+        for name in names:
+            path = os.path.join(top, name)
+            relative = os.path.relpath(path, folder).replace(os.sep, "/")
+            if is_link(path):
+                links.append(relative)
+                continue
+            try:
+                info = os.stat(path)
+            except OSError:
+                continue
+            files[relative] = (info.st_size, info.st_mtime_ns)
+    return files, links
+
+
+def check_folder_unchanged(before, after, report):
+    changed = sorted(set(before) ^ set(after) |
+                     {name for name in set(before) & set(after) if before[name] != after[name]})
+    if changed:
+        report.error("the plugin changed its own folder (%s%s): Zhiyi's consent covers every file "
+                     "there, so the user would be asked to confirm it again. Write to the \"data_dir\" "
+                     "given in initialize instead" % (", ".join(changed[:5]),
+                                                       ", ..." if len(changed) > 5 else ""))
+    else:
+        report.ok("its folder is unchanged (the consent still holds)")
+
+
 def check(args):
     report = Report()
     print("checking " + os.path.abspath(args.plugin))
     manifest, program = check_manifest(args.plugin, args.program, report)
     if manifest is None or args.manifest_only:
+        return report.status(args.strict)
+    before, links = folder_files(manifest["folder"])
+    if links:
+        report.error("links (junctions or symbolic links) are not allowed in a plugin folder: %s"
+                     % ", ".join(links[:5]))
         return report.status(args.strict)
     capabilities = manifest["capabilities"]
     try:
@@ -672,23 +1550,54 @@ def check(args):
         return report.status(args.strict)
     failed = False  # it crashed or hung: how it leaves says nothing more
     try:
-        ms = plugin.initialize(capabilities, args.start_timeout)
-        report.ok("initialize  %.0f ms" % ms)
+        ms = plugin.initialize(manifest, args.start_timeout)
+        report.ok("initialize (%s)  %.0f ms" % (", ".join(capabilities), ms))
         if "next" in capabilities:
-            for name, params in next_cases():
+            for name, params, chars in next_cases():
+                params = next_params(params, args.context_next if chars is None else chars)
                 reply, ms = plugin.call("next", params, args.timeout)
                 show_next(report, name, params, reply, ms)
         if "rank" in capabilities:
             for name, case in rank_cases():
-                params = rank_params(case, args.context_chars)
+                params = rank_params(case, args.context_rank)
                 reply, ms = plugin.call("rank", params, args.timeout)
-                show_rank(report, name, params, reply, ms, manifest["combine"])
-        if len(capabilities) == 2:
-            # The host may send one of each before either is answered.
-            ids = [plugin.send("next", next_cases()[0][1]),
-                   plugin.send("rank", rank_params(rank_cases()[0][1], args.context_chars))]
+                show_rank(report, name, params, reply, ms)
+        if "compose" in capabilities:
+            for name, case in compose_cases(manifest["generate"]):
+                params = compose_params(case, args.context_compose)
+                reply, ms = plugin.call("compose", params, args.timeout)
+                show_compose(report, name, params, reply, ms, manifest["generate"])
+        if "translate" in capabilities:
+            options = manifest["translate"]
+            due = max(options["timeout_ms"] / 1000.0, MIN_TRANSLATE_TIMEOUT)
+            for name, params, chars, unlisted in translate_cases(options):
+                params = dict(params, context=last_chars(params["context"],
+                                                         args.context_translate if chars is None else chars))
+                reply, ms = plugin.call("translate", params, args.timeout)
+                show_translate(report, name, params, reply, ms, due, unlisted)
+            check_cancelled(report, plugin, "translate, cancelled at once (a newer page replaced it)",
+                            "translate", dict(translate_cases(options)[0][1], context=""),
+                            ("cancel", lambda request: {"id": request}))
+        if "voice" in capabilities:
+            if manifest["voice"]["mode"] == "final":
+                check_final(report, plugin, manifest["voice"], args.timeout)
+            else:
+                check_stream(report, plugin, manifest["voice"], args.timeout)
+        together = [name for name in ("next", "rank", "compose", "translate") if name in capabilities]
+        if len(together) >= 2:
+            # The host may send one of each before any is answered.
+            ids = []
+            if "next" in together:
+                ids.append(plugin.send("next", next_params(next_cases()[0][1], args.context_next)))
+            if "rank" in together:
+                ids.append(plugin.send("rank", rank_params(rank_cases()[0][1], args.context_rank)))
+            if "compose" in together:
+                ids.append(plugin.send("compose",
+                                       compose_params(compose_cases()[0][1], args.context_compose)))
+            if "translate" in together:
+                ids.append(plugin.send("translate", translate_cases(manifest["translate"])[0][1]))
             plugin.wait(ids, args.timeout)
-            report.ok("next and rank sent together: both answered")
+            report.ok("%s sent together: all answered" % " and ".join(together))
     except RuntimeError as error:
         report.error(str(error))
         failed = True
@@ -701,11 +1610,17 @@ def check(args):
     if plugin.junk:
         report.error("%d line(s) on standard output are not messages (log to standard error), "
                      "e.g. %r" % (len(plugin.junk), plugin.junk[0]))
+    if plugin.not_utf8:
+        report.error("%d answer(s) are not valid UTF-8 (an invalid byte or a lone surrogate): the host "
+                     "fails such an answer at once and sends the request again, at most twice"
+                     % plugin.not_utf8)
     if plugin.had_nan:
-        report.warn("NaN or Infinity in an answer: the host reads it as null")
+        report.warn("NaN, Infinity or a number out of a double's range in an answer: the host reads that "
+                    "value as null")
     if plugin.ignored:
-        report.note("%d message(s) the host ignores (notifications, ids that are not integers)"
-                    % plugin.ignored)
+        report.note("%d message(s) the host ignores (notifications other than voice.partial / voice.progress "
+                    "of a voice plugin, ids that are not integers)" % plugin.ignored)
+    check_folder_unchanged(before, folder_files(manifest["folder"])[0], report)
     show_log(plugin, report.errors or args.verbose)
     return report.status(args.strict)
 
@@ -726,10 +1641,15 @@ def load_cases(path):
             case = json.loads(line)
             if case.get("method") == "rank":
                 ok = bool(case.get("candidates")) and isinstance(case.get("answer"), str)
+            elif case.get("method") == "compose":
+                # "answer": a hint that should win; "expect_sentence": the (written or hint)
+                # sentence that should win.
+                ok = bool(case.get("candidates")) and any(
+                    isinstance(case.get(key), str) for key in ("answer", "expect_sentence"))
             else:
                 ok = case.get("method") == "next" and bool(case.get("answers"))
             if not ok:
-                raise ValueError("%s, line %d: not a rank or next case" % (path, number))
+                raise ValueError("%s, line %d: not a rank, compose or next case" % (path, number))
             cases.append(case)
     return cases
 
@@ -745,41 +1665,52 @@ def bench(args):
         report.error(str(error))
         return report.status(False)
     cases = [case for case in cases if case["method"] in manifest["capabilities"]]
+    if not manifest["generate"]:  # only a plugin that writes sentences can find a missing one
+        cases = [case for case in cases if "expect_sentence" not in case]
     try:
         plugin = PluginProcess(manifest, program)
     except OSError as error:
         report.error("cannot start the program: %s" % error)
         return report.status(False)
-    times = {"next": [], "rank": []}
-    silent = {"next": 0, "rank": 0}
-    first_hits = {"next": 0, "rank": 0}
-    page_hits, listed_hits = 0, 0
+    times = {"next": [], "rank": [], "compose": []}
+    silent = {"next": 0, "rank": 0, "compose": 0}
+    first_hits = {"next": 0, "rank": 0, "compose": 0}
+    listed_hits = {"rank": 0, "compose": 0}
+    page_hits = 0
     started = None
     try:
-        started = plugin.initialize(manifest["capabilities"], args.start_timeout)
+        started = plugin.initialize(manifest, args.start_timeout)
         for case in cases:
             method = case["method"]
             if method == "rank":
-                params = rank_params(case, args.context_chars)
+                params = rank_params(case, args.context_rank)
+            elif method == "compose":
+                params = compose_params(case, args.context_compose)
             else:
                 params = {"lang": case.get("lang", "zh"), "count": 5,
-                          "context": last_chars(case.get("context", ""), args.context_chars)}
+                          "context": last_chars(case.get("context", ""), args.context_next)}
             reply, ms = plugin.call(method, params, args.timeout)
             times[method].append(ms)
             if reply.get("error") is not None:
                 report.warn("%s: error %s" % (method, reply["error"]))
             result = None if reply.get("error") is not None else reply.get("result")
-            if method == "rank":
+            if method in ("rank", "compose"):
                 texts = [candidate["text"] for candidate in params["candidates"]]
-                scores = read_scores(result, len(texts))[0]
-                best = None if scores is None else pick(scores, manifest["combine"])
-                silent[method] += best is None
-                shown = texts[best or 0]
-                first_hits[method] += shown == case["answer"]
-                listed_hits += texts[0] == case["answer"]
-                if args.verbose and shown != case["answer"]:
+                wanted = case.get("expect_sentence", case.get("answer"))
+                if method == "compose":
+                    first = compose_first(read_compose(result, len(texts)), texts)
+                    silent[method] += first is None
+                    shown = texts[0] if first is None else first[0]
+                else:
+                    scores = read_scores(result, len(texts))[0]
+                    best = None if scores is None else pick(scores)
+                    silent[method] += best is None
+                    shown = texts[best or 0]
+                first_hits[method] += shown == wanted
+                listed_hits[method] += texts[0] == wanted
+                if args.verbose and shown != wanted:
                     print("  miss  %s [%s] -> %s, wanted %s" % (
-                        params["context"], params["input"], shown, case["answer"]))
+                        params["context"], params["input"], shown, wanted))
             else:
                 words = None if result is None else read_words(result, params["count"])[0]
                 if words is None:
@@ -793,23 +1724,30 @@ def bench(args):
         report.error(str(error))
     plugin.stop()
     if started is not None:
-        print("start %.0f ms; context cut to %d characters; cases: %s" % (
-            started, args.context_chars, os.path.basename(args.cases)))
-    for method in ("rank", "next"):
+        print("start %.0f ms; context cut to %d (rank), %d (compose), %d (next) characters; cases: %s" % (
+            started, args.context_rank, args.context_compose, args.context_next, os.path.basename(args.cases)))
+    for method in ("rank", "compose", "next"):
         count = len(times[method])
         if not count:
             continue
         print("%s: %d cases, no opinion on %d; time p50 %.1f ms, p95 %.1f ms, max %.1f ms" % (
             method, count, silent[method], percentile(times[method], 0.5),
             percentile(times[method], 0.95), max(times[method])))
-        if method == "rank":
-            print("  top-1 %.1f%% (the order as listed: %.1f%%; the built-in model is not run here)"
-                  % (100.0 * first_hits[method] / count, 100.0 * listed_hits / count))
+        if method in ("rank", "compose"):
+            print("  top-1 %.1f%% (the order as listed: %.1f%%; no built-in model is involved)"
+                  % (100.0 * first_hits[method] / count, 100.0 * listed_hits[method] / count))
         else:
             print("  a listed answer first %.1f%%, among 5 words %.1f%%"
                   % (100.0 * first_hits[method] / count, 100.0 * page_hits / count))
     show_log(plugin, report.errors or args.verbose)
     return report.status(False)
+
+
+def context_number(text):
+    value = int(text)
+    if not 0 <= value <= MAX_CONTEXT_CHARS:
+        raise argparse.ArgumentTypeError("from 0 to %d" % MAX_CONTEXT_CHARS)
+    return value
 
 
 def main(argv=None):
@@ -827,8 +1765,13 @@ def main(argv=None):
         sub = commands.add_parser(name, help=text, description=text)
         sub.add_argument("plugin", help="the plugin's folder (its name is the id)")
         sub.add_argument("--program", help="run this .exe instead of the one command[0] names")
-        sub.add_argument("--context-chars", type=int, default=32,
-                         help="context sent with the requests, as set in Settings (default 32)")
+        for role, title in (("rank", "word choice"), ("compose", "composition"), ("next", "next words"),
+                            ("translate", "translation")):
+            sub.add_argument("--context-" + role, type=context_number, default=CONTEXT_DEFAULTS[role],
+                             metavar="N",
+                             help="characters before the caret sent with %s requests: the %s row's "
+                                  "Context number in Settings > Models, 0-1024 (default %d)"
+                             % (role, title, CONTEXT_DEFAULTS[role]))
         sub.add_argument("--timeout", type=float, default=CALL_TIMEOUT,
                          help="seconds to wait for an answer (default 60, as the host)")
         sub.add_argument("--start-timeout", type=float, default=START_TIMEOUT,

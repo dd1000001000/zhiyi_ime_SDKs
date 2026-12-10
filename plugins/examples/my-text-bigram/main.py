@@ -1,7 +1,11 @@
 # Copyright (c) 2026 Zhiyi IME Contributors. Apache-2.0.
-"""Next words and word choice learned from your own texts. Standard library only, offline.
+"""Next words, word choice and sentence composition learned from your own texts. Standard library only, offline.
 
-Put UTF-8 (or GB18030) .txt files you may use into texts\\ and click "Reload" in Settings.
+Put UTF-8 (or GB18030) .txt files you may use into the texts\\ folder of this plugin's data folder,
+%LOCALAPPDATA%\\zhiyi\\plugin-data\\my-text-bigram\\texts\\ (make it), and click "Reload" in Settings.
+Texts there need no new confirmation: the data folder is not part of the plugin. While it is missing,
+the packaged texts\\sample.txt is read. Editing files in the plugin's own folder (texts\\ there
+included) changes the plugin, so Settings asks for the confirmation again at "Reload".
 MY_TEXT_DIR (plugin.json "env") names another folder.
 
 This is a counting model, not a neural network: it shows the protocol, and it only speaks up
@@ -41,8 +45,17 @@ def read_texts(folder):
 
 
 class Bigram(zhiyi_plugin.Plugin):
+    def texts_folder(self):
+        """texts\\ in the data folder when it is there (the user's texts: no new confirmation when
+        they change), else the packaged texts\\ (relative: the plugin's folder)."""
+        if self.data_dir:
+            mine = os.path.join(self.data_dir, "texts")
+            if os.path.isdir(mine):
+                return mine
+        return "texts"
+
     def setup(self, capabilities):
-        folder = os.environ.get("MY_TEXT_DIR") or "texts"  # relative: the plugin's folder
+        folder = os.environ.get("MY_TEXT_DIR") or self.texts_folder()
         texts = read_texts(folder)
         self.text = "\n".join(texts)
         # After one, two or three Chinese characters: which character follows, how often.
@@ -68,7 +81,7 @@ class Bigram(zhiyi_plugin.Plugin):
 
     def following(self, before):
         """The characters seen after the longest ending of `before` (3 or 2 characters) that was
-        seen at all. One character alone says too little to replace the built-in model's words."""
+        seen at all. One character alone says too little to show next words."""
         for size in (3, 2):
             counts = self.chinese.get(before[-size:]) if len(before) >= size else None
             if counts:
@@ -97,7 +110,7 @@ class Bigram(zhiyi_plugin.Plugin):
                 if often < 2 or often < 0.7 * sum(more.values()):
                     break
                 word += character
-            words.append((word, times / total))
+            words.append(zhiyi_plugin.Word(word, times / total))
         return words
 
     def next_english(self, request):
@@ -106,11 +119,15 @@ class Bigram(zhiyi_plugin.Plugin):
         if not counts:
             return None
         total = sum(counts.values())
-        return [(word, times / total) for word, times in counts.most_common(request.count)]
+        return [zhiyi_plugin.Word(word, times / total) for word, times in counts.most_common(request.count)]
 
     # --- word choice ---
 
     def rank(self, request):
+        if request.is_english:
+            return self.rank_english(request)
+        if request.scheme not in ("pinyin", "wubi"):
+            return None  # a scheme this plugin does not know: no opinion
         tail = re.search(CHINESE.pattern + "$", request.context)
         before = tail.group()[-2:] if tail else ""
         scores = []
@@ -122,7 +139,35 @@ class Bigram(zhiyi_plugin.Plugin):
                 score += 2.0 * math.log1p(self.text.count(before + candidate.text))
             scores.append(score)
         # Every candidate gets a score (only scored ones can win), unless the texts tell
-        # nothing apart: then the built-in order stays untouched.
+        # nothing apart: then the default (dictionary) order stays untouched.
+        if max(scores) - min(scores) <= 0.0:
+            return None
+        return scores
+
+    def rank_english(self, request):
+        """English word completion: the candidates complete the letters being typed; a word that
+        followed the word before the caret in your texts goes first, the others stay behind it in
+        their (word frequency) order."""
+        words = ENGLISH.findall(request.context)
+        counts = self.english.get(words[-1].lower()) if words else None
+        if not counts:
+            return None
+        scores = [math.log1p(counts[c.text]) if counts[c.text] else None for c in request.candidates]
+        # A candidate without a score has no opinion: it is not put in front of a scored one.
+        return scores if any(score is not None for score in scores) else None
+
+    # --- sentence composition ---
+
+    def compose(self, request):
+        """Whole sentences with the same pinyin: the sentence whose neighbouring characters
+        were seen together most often in your texts goes first."""
+        tail = re.search(CHINESE.pattern + "$", request.context)
+        before = tail.group()[-1:] if tail else ""
+        scores = []
+        for candidate in request.candidates:
+            text = before + candidate.text
+            score = sum(math.log1p(self.text.count(text[i:i + 2])) for i in range(len(text) - 1))
+            scores.append(score)
         if max(scores) - min(scores) <= 0.0:
             return None
         return scores

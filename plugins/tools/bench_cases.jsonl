@@ -32,6 +32,12 @@
 {"method":"rank","input":"qingchu","pinyin":"qing'chu","context":"下班前把缓存","candidates":["清楚","清除"],"answer":"清除"}
 {"method":"rank","input":"qingchu","pinyin":"qing'chu","context":"黑板上的字看不","candidates":["清楚","清除"],"answer":"清楚"}
 {"method":"rank","input":"jieshou","pinyin":"jie'shou","context":"这份工作下周由小李","candidates":["接受","接手","介绍"],"answer":"接手"}
+{"method":"compose","input":"jintiantianqihenhao","pinyin":"jin'tian'tian'qi'hen'hao","context":"周末想出门，先看了天气预报，","candidates":["今天天气很好","今天天汽很好","今天田气很好"],"answer":"今天天气很好"}
+{"method":"compose","input":"womenzoulema","pinyin":"wo'men'zou'le'ma","context":"对面的车站已经没有人了，","candidates":["我们走了吗","我们奏了吗","我们揍了吗"],"answer":"我们走了吗"}
+{"method":"compose","input":"mingtianqugongyuan","pinyin":"ming'tian'qu'gong'yuan","context":"周六不上班，","candidates":["明天去公园","明天去公元","名天去公园"],"answer":"明天去公园"}
+{"method":"compose","input":"wozaixiexinde","pinyin":"wo'zai'xie'xin'de","context":"桌上摊着信纸，","candidates":["我在写信的","我在写新的","我在谢信的"],"answer":"我在写信的"}
+{"method":"compose","input":"tamenzhengzaikaihui","pinyin":"ta'men'zheng'zai'kai'hui","context":"会议室里坐满了人，","candidates":["他们正在开会","他们正在开汇","他们争在开会"],"answer":"他们正在开会"}
+{"method":"compose","input":"zhegeruanjianhenhaoyong","pinyin":"zhe'ge'ruan'jian'hen'hao'yong","context":"","candidates":["这个软件很好用","这个软剑很好用","这个软件很好涌"],"answer":"这个软件很好用"}
 {"method":"next","lang":"zh","context":"今天天气","answers":["很好","不错","好","很","真"]}
 {"method":"next","lang":"zh","context":"非常感谢您的","answers":["支持","帮助","回复","关注","理解","来信"]}
 {"method":"next","lang":"zh","context":"周末我们一起去","answers":["吃饭","看","公园","爬山","玩","逛街"]}
@@ -48,3 +54,9 @@
 {"method":"next","lang":"en","context":"See you next ","answers":["week","time","month","year","Monday","Friday"]}
 {"method":"next","lang":"en","context":"Could you send me the ","answers":["file","link","report","details","document","latest"]}
 {"method":"next","lang":"en","context":"Have a nice ","answers":["day","weekend","trip","evening","holiday"]}
+{"method":"compose","input":"jintiantianqihenhao","pinyin":"jin'tian'tian'qi'hen'hao","context":"周末想出门，先看了天气预报，","candidates":["今天天汽很好","今天田气很好"],"expect_sentence":"今天天气很好"}
+{"method":"rank","scheme":"english","input":"th","context":"Thank you for coming. See you next week. I will send it ","candidates":["the","this","that","them","there","then"],"answer":"the"}
+{"method":"rank","scheme":"english","input":"mee","context":"Let's schedule a ","candidates":["meet","meeting","meek","meetings"],"answer":"meeting"}
+{"method":"rank","scheme":"english","input":"sch","context":"The kids walk to ","candidates":["school","schedule","schema","scheme"],"answer":"school"}
+{"method":"rank","scheme":"english","input":"sch","context":"Please update the project ","candidates":["school","schedule","schema","scheme"],"answer":"schedule"}
+{"method":"rank","scheme":"english","input":"pre","context":"Could you send the ","candidates":["present","prefer","presentation","pretty","previous"],"answer":"presentation"}

@@ -12,6 +12,7 @@ becomes a suggestion. A base model suits this better than a chat model.
 import json
 import os
 import re
+import time
 import urllib.request
 
 import zhiyi_plugin
@@ -19,6 +20,7 @@ import zhiyi_plugin
 CHINESE = re.compile("\\s*([\u3400-\u9fff\uf900-\ufaff]{1,4})")
 ENGLISH = re.compile(r"\s*([A-Za-z]+(?:'[A-Za-z]+)?)")
 SAMPLES = 5
+BUDGET_SECONDS = 20  # for all the calls of one request together
 
 
 class OllamaNext(zhiyi_plugin.Plugin):
@@ -28,14 +30,14 @@ class OllamaNext(zhiyi_plugin.Plugin):
         # No system proxy: the request must not leave through one by accident.
         self.http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-    def generate(self, prompt, temperature, seed):
+    def generate(self, prompt, temperature, seed, timeout):
         body = {"model": self.model, "prompt": prompt, "raw": True, "stream": False,
                 "keep_alive": "30m",
                 "options": {"num_predict": 8, "temperature": temperature, "seed": seed}}
         request = urllib.request.Request(self.url + "/api/generate",
                                          data=json.dumps(body).encode("utf-8"),
                                          headers={"Content-Type": "application/json"})
-        with self.http.open(request, timeout=50) as response:
+        with self.http.open(request, timeout=timeout) as response:
             return json.loads(response.read().decode("utf-8")).get("response", "")
 
     def next(self, request):
@@ -43,17 +45,23 @@ class OllamaNext(zhiyi_plugin.Plugin):
             return None
         pattern = ENGLISH if request.lang == "en" else CHINESE
         words = []
+        # One budget for the whole request, far below the host's 60 s: a process that answers nothing
+        # for 60 s is ended as hung (and turned off after 3 times in 10 minutes).
+        deadline = time.monotonic() + BUDGET_SECONDS
         try:
             for sample in range(min(request.count, SAMPLES)):
-                text = self.generate(request.context, 0.0 if sample == 0 else 0.8, sample)
+                left = deadline - time.monotonic()
+                if left < 1:
+                    break  # out of time: what was found so far
+                text = self.generate(request.context, 0.0 if sample == 0 else 0.8, sample, left)
                 found = pattern.match(text)
                 if found and found.group(1) not in words:
                     words.append(found.group(1))
         except OSError as error:  # Ollama is not running, or has no such model
             zhiyi_plugin.log("Ollama:", error)
             if not words:
-                return None  # the built-in model's words instead
-        return words
+                return None  # no next words (there is no built-in fallback)
+        return [zhiyi_plugin.Word(word) for word in words]  # no probability: Ollama gives none here
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@
 
 上文发给 `OLLAMA_URL`（默认 `http://127.0.0.1:11434`，即本机）。改成别的地址就是把你输入的内容发到那里。
 
-Ollama 没开或没有这个模型时插件回答“没有意见”，仍显示内置联想。
+Ollama 没开或没有这个模型时插件回答“没有意见”，这时联想不显示（选了插件的联想没有内置模型顶替）。
 
 Next words from a model served by a local Ollama (which you install, with a model you pull). No Python
 packages. The text before the caret is sent to `OLLAMA_URL`, this computer by default.

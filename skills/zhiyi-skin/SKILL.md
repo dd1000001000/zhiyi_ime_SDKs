@@ -35,35 +35,52 @@ it, and do not download a tool from elsewhere.
 | `new <path or id> [--template basic\|figure]` | New skin from a template (a bare id: the skins folder; `.\id`: here) | only the new folder |
 | `validate <dir> [--json] [--strict]` | Check the files; exit 0 usable, 1 warnings with `--strict`, 2 errors | no |
 | `preview <dir> [--out D] [--dpi 100,150,200]` | Draw the window offscreen, default into `<dir>\.preview` | no |
-| `list`, `where` | Installed skins; the skins folder | no |
-| `apply <dir\|id>` | Copy into the skins folder and switch the input method to it | yes |
-| `reset` | Back to the built-in theme | yes |
+| `list [--json]`, `where` | Installed skins (and the two built-in looks); the skins folder | no |
+| `apply <dir\|id\|@light\|@dark>` | Copy into the skins folder and switch the input method to it (`@light` / `@dark`: the built-in looks) | yes |
+| `import <zip or dir> [--id X] [--replace\|--rename]` | Check and install a zip or folder into the skins folder (a taken id fails unless `--replace` / `--rename`) | yes |
+| `remove <id> [--reset]`, `rename <id> <name>` | Recycle Bin (only a real skin: a folder of exactly that id with a `skin.json`, not a link) / change the name shown in Settings | yes |
+| `reset [--light\|--dark]` | Back to a built-in look | yes |
 
 ## Steps
 
 1. Ask what look the user wants and whether they have pictures they may use. Then
-   `& $skin new .\<id>` (add `--template figure` for a picture beside the box).
-2. Edit `skin.json` and the pictures. Give `variants.dark` all of its colors.
+   `& $skin new .\<id>` (add `--template figure` for a figure standing beside the box).
+2. Edit `skin.json` and the pictures. A skin is one look (no light / dark variants): for a dark
+   skin set `"base": "moon_dark"` and give every color; for both looks make two skins.
 3. `& $skin validate . --json`. Fix every error; read the warnings.
 4. `& $skin preview .`, then **look at** `.preview\sheet.png`, and single
    `.preview\<state>@<percent>.png` files for details. `.preview\layout.json` says where each
    decoration is and why one is hidden. Do not report success without having looked.
 5. Repeat 2 to 4 until it is right. Show the user the preview.
 6. `& $skin apply .` only when the user asked for the skin to be used or agreed to it. Tell them
-   how to undo it (`reset`, or Settings > General > Skin > None).
+   how to undo it (`reset`, or Settings > Skin > Zhiyi Light / Zhiyi Dark > Use). The user can also
+   import the folder or a .zip of it on that page.
 
 ## What to check in the preview
 
-- Text, numbers and comments readable on every background: normal, selected, hovered, recommended,
-  light and dark.
+- Text, numbers and comments readable on every background: normal, selected, hovered, recommended.
 - Nothing covers text, the page arrows or the line being typed (the yellow band in `document.png`).
 - Long candidates, the long preedit and the vertical layout still look right.
 - Each decoration is visible in at least one state.
 
 ## Common mistakes
 
-- The candidate window is usually below the line being typed: a picture on top of the box (the
-  default anchor) is then hidden. Put it beside or below, with a second entry for `above_caret`.
+- By default a decoration never covers the line being typed (`caret_overlap` `hide`): one that
+  would is hidden, whatever its left-right position. The candidate window is usually below that
+  line, so a picture on top of the box (the default anchor) is then hidden. Put it beside or below
+  (the `figure` template stands its figure beside the box). Set `caret_overlap` to `keep` only when
+  the user wants a picture over the typed line, such as a figure standing on the box's top edge.
+- Colors are `#RRGGBBAA` with the alpha LAST (not Android's `#AARRGGBB`). A font family name must be
+  shorter than 32 characters.
+- A background picture without `slice` is stretched whole, corners too. `corner_radius` cuts the
+  picture and `border_width` is drawn over it: set both to 0 to show a frame whole. Give each side of
+  `padding` at least the frame width (`slice` / `scale`) plus `highlight_padding`.
+- The decorations of one layout may take at most one million DIP² together (the sum of their
+  areas). `candidate.layouts.<layout>.decorations` replaces the whole list (full entries).
+- The shadow follows the background picture's outline; EXIF orientation is honoured (the size is the
+  turned one); a JPEG or opaque PNG decoration is drawn as a rectangle.
+- `recommend_start` / `recommend_end` should come from the skin's accent color, not the default
+  blue and purple.
 - A background picture needs an opaque `colors.background` close to it, for the places that draw
   colors only.
 - `scale` is image pixels per DIP and `slice` is in image pixels; DIP elsewhere.

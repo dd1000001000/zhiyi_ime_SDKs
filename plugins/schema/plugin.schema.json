@@ -3,33 +3,254 @@
   "title": "Zhiyi IME model plugin manifest (plugin.json), protocol 0",
   "description": "The host's own limits are in UTF-8 bytes (name 256, version 64, description 2048, a command part or env value 4096; the file 64 KB); maxLength here counts characters, so zhiyi_plugin_check.py is the authority. Unknown keys are ignored.",
   "type": "object",
-  "required": ["protocol", "name", "version", "command", "capabilities"],
+  "required": [
+    "protocol",
+    "name",
+    "version",
+    "command",
+    "capabilities"
+  ],
   "properties": {
-    "protocol": { "const": 0 },
-    "name": { "type": "string", "minLength": 1, "maxLength": 256 },
-    "version": { "type": "string", "minLength": 1, "maxLength": 64 },
-    "description": { "type": "string", "maxLength": 2048 },
+    "protocol": {
+      "const": 0
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "version": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 2048
+    },
     "command": {
       "description": "A .exe or an interpreter's name, then arguments. Not .bat, .cmd or .ps1.",
       "type": "array",
       "minItems": 1,
       "maxItems": 64,
       "prefixItems": [
-        { "type": "string", "minLength": 1, "not": { "pattern": "\\.([bB][aA][tT]|[cC][mM][dD]|[pP][sS]1)$" } }
+        {
+          "type": "string",
+          "minLength": 1,
+          "not": {
+            "pattern": "\\.([bB][aA][tT]|[cC][mM][dD]|[pP][sS]1)$"
+          }
+        }
       ],
-      "items": { "type": "string", "maxLength": 4096 }
+      "items": {
+        "type": "string",
+        "maxLength": 4096
+      }
     },
     "capabilities": {
+      "description": "next 联想, rank 选词, compose 组句, translate (glosses in learning mode), voice (speech recognition, mode final or stream). A name the host does not know makes the manifest invalid.",
       "type": "array",
       "minItems": 1,
-      "items": { "enum": ["next", "rank"] }
+      "items": {
+        "enum": [
+          "next",
+          "rank",
+          "compose",
+          "translate",
+          "voice"
+        ]
+      }
     },
-    "combine": { "enum": ["replace", "add"], "default": "replace" },
+    "combine": {
+      "description": "Retired, new plugins do not write it. \"add\" is treated as \"replace\" since v2: the built-in model does not run for a scenario a plugin serves, so there are no built-in scores to add. Accepted and checked, no effect.",
+      "enum": [
+        "replace",
+        "add"
+      ],
+      "default": "replace"
+    },
+    "generate": {
+      "description": "true: my compose answers may carry \"sentences\" (whole sentences I wrote); ask me even when the default composer made only one sentence. Composition only.",
+      "type": "boolean",
+      "default": false
+    },
     "env": {
       "type": "object",
       "maxProperties": 64,
-      "propertyNames": { "pattern": "^[^=]+$" },
-      "additionalProperties": { "type": "string", "maxLength": 4096 }
+      "propertyNames": {
+        "pattern": "^[^=]+$"
+      },
+      "additionalProperties": {
+        "type": "string",
+        "maxLength": 4096
+      }
+    },
+    "voice": {
+      "description": "Required with the \"voice\" capability (read only then). \"mode\" is how the host talks to the plugin and is never guessed: \"final\" = one voice.recognize with the whole recording after the user stopped, one answer; \"stream\" = voice.begin, voice.audio packets while the user speaks, voice.partial snapshots back, voice.end with the final text (protocol.md 7.3).",
+      "type": "object",
+      "required": [
+        "mode"
+      ],
+      "properties": {
+        "mode": {
+          "enum": [
+            "final",
+            "stream"
+          ]
+        },
+        "languages": {
+          "description": "Recognition languages the plugin takes (the user's setting is auto, zh, en or yue).",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,16}$"
+          },
+          "default": [
+            "auto",
+            "zh",
+            "en",
+            "yue"
+          ]
+        },
+        "itn": {
+          "description": "The plugin understands the \"itn\" parameter (numbers as digits); only then the host sends it.",
+          "type": "boolean",
+          "default": false
+        },
+        "hotwords": {
+          "description": "Reserved; the host sends no hot words.",
+          "type": "boolean",
+          "default": false
+        },
+        "punctuated": {
+          "description": "The text comes with punctuation (a hint in Settings; the host adds none).",
+          "type": "boolean",
+          "default": true
+        },
+        "max_seconds": {
+          "description": "The longest recording the plugin takes; the host records at most the smaller of this and the user's limit.",
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 300,
+          "default": 300
+        },
+        "timeout_ms": {
+          "description": "The fixed part of the final answer's limit: min(180 s, timeout_ms + rtf x seconds of audio), counted from the end of the recording (or from when the plugin was ready). Default 15000 for final, 10000 for stream.",
+          "type": "integer",
+          "minimum": 2000,
+          "maximum": 60000
+        },
+        "rtf": {
+          "description": "Seconds allowed per second of audio on top of timeout_ms. Default 1.0 for final, 0.5 for stream.",
+          "type": "number",
+          "minimum": 0,
+          "maximum": 3
+        },
+        "load_timeout_ms": {
+          "description": "From the voice key to the plugin being ready (initialize answered: load models in setup()).",
+          "type": "integer",
+          "minimum": 5000,
+          "maximum": 120000,
+          "default": 30000
+        },
+        "cloud": {
+          "description": "The plugin sends the recording over the network; the consent dialog says so. Only a statement: the host does not check it.",
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "translate": {
+      "description": "Optional with the \"translate\" capability (read only then).",
+      "type": "object",
+      "properties": {
+        "sources": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": {
+            "enum": [
+              "zh",
+              "en"
+            ]
+          },
+          "default": [
+            "zh",
+            "en"
+          ]
+        },
+        "targets": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": {
+            "enum": [
+              "en",
+              "ja",
+              "ko",
+              "fr",
+              "de",
+              "es",
+              "ru",
+              "zh"
+            ]
+          },
+          "default": [
+            "en",
+            "ja",
+            "ko",
+            "fr",
+            "de",
+            "es",
+            "ru",
+            "zh"
+          ]
+        },
+        "pos": {
+          "description": "Answers may carry \"pos\".",
+          "type": "boolean",
+          "default": false
+        },
+        "alternatives": {
+          "description": "Answers may carry \"alternatives\" (up to 2 more senses).",
+          "type": "boolean",
+          "default": false
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 30000,
+          "default": 10000
+        },
+        "cloud": {
+          "description": "The plugin sends the words over the network (a statement, not checked).",
+          "type": "boolean",
+          "default": false
+        }
+      }
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "capabilities": {
+            "contains": {
+              "const": "voice"
+            }
+          }
+        },
+        "required": [
+          "capabilities"
+        ]
+      },
+      "then": {
+        "required": [
+          "voice"
+        ]
+      }
+    }
+  ]
 }

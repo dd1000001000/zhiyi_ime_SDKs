@@ -10,36 +10,45 @@
 | `plugins/docs/protocol.md` | 模型插件协议 0（[English](plugins/docs/protocol.en.md)） |
 | `plugins/schema/` | `plugin.json` 和协议消息的 JSON Schema |
 | `plugins/python/zhiyi_plugin.py` | Python 辅助模块（只用标准库，3.8 以上），复制到你的插件文件夹 |
-| `plugins/template/` | 插件模板 |
-| `plugins/examples/` | `my-text-bigram`（只用标准库，联想 + 选词）、`llama-cpp-rank`（需 llama-cpp-python 和 GGUF）、`ollama-next`（需 Ollama） |
+| `plugins/template/` | 插件模板；带 `AGENTS.md`，整个文件夹交给 AI 编程助手即可接入你的模型 |
+| `plugins/examples/` | `my-text-bigram`（只用标准库，联想 + 选词 + 组句）、`llama-cpp-rank`（选词 + 组句，需 llama-cpp-python 和 GGUF）、`ollama-next`（需 Ollama） |
 | `plugins/tools/zhiyi_plugin_check.py` | 检查（`check`）和测速（`bench`）插件 |
 | `skills/zhiyi-model-plugin/` | 给 AI 编程助手的说明：写模型插件 |
 | `skills/zhiyi-skin/`、`skins/` | 给 AI 编程助手的皮肤说明，以及皮肤格式和模板 |
 
 ## 模型插件（实验性）
 
-插件是知意后台服务启动的一个独立程序，做**联想**（上屏后推荐下一个词）和/或**选词**（在候选里挑第一个），
-通过标准输入输出交换 JSON-RPC 消息，任何语言都能写。默认关闭，需要用户在设置里逐个确认。协议版本 0，以后可能
-有不兼容的改动。
+插件是知意后台服务启动的一个独立程序，做**联想**（上屏后推荐下一个词）、**选词**（给候选词重排）、**组句**（给知意默认拼好的整句打分，
+也可以自己写出整句）、**翻译**（学习模式里候选旁的释义）和/或**语音**（语音识别），通过标准输入输出交换 JSON-RPC 消息，任何语言都能写。
+选词、组句、联想三个场景互相独立，每个场景要么用知意内置模型，要么用一个插件；**选了插件的场景完全交给插件，不再经过内置模型**。
+翻译和语音各有一行，选“内置模型 / 插件 / 不使用”（“不使用”就是关闭翻译 / 语音输入），见 `plugins/docs/protocol.md` 第 7 节。
+默认关闭，需要用户在设置里逐个确认。协议版本 0，以后可能有不兼容的改动。
 
-> **给用户：**插件会收到用它时输入的编码、拼音和候选词，以及光标前的文字；它是以你的账户权限运行的程序，可能
+> **给用户：**插件会收到用它时输入的编码、拼音和候选词，翻译插件收到要翻译的候选词，语音插件会收到麦克风录音；
+> 光标前的文字按“设置 > 模型”里每一项的“上文”字数发送（0 = 不发送，语音不收上文）。插件是以你的账户权限运行的程序，可能
 > 联网、读写文件。知意不审查第三方插件，也无法对它们作任何保证。只运行你信得过的插件。
 
-三步做一个：
+**交给 AI 助手做：**把 `plugins/template/` 整个文件夹交给 AI 编程助手，说“把我的模型接进知意输入法”。文件夹里的 `AGENTS.md`
+告诉它怎么问你、怎么改、怎么自测、怎么打成 zip；你只需要在“设置 > 模型 > 已安装的模型 > 导入…”里选这个 zip（设置里只能导入 zip，
+`plugin.json` 要直接在 zip 的最上层），在“设置 > 模型 > 使用哪个模型”的下拉框里选它，并自己确认对话框。
+
+自己做，三步：
 
 ```powershell
-# 1. 复制模板，文件夹名就是插件 id
-New-Item -ItemType Directory -Force $env:USERPROFILE\zhiyi\plugins | Out-Null
-Copy-Item -Recurse plugins\template $env:USERPROFILE\zhiyi\plugins\my-plugin
+# 1. 复制模板到你自己的工作文件夹，文件夹名就是插件 id
+Copy-Item -Recurse plugins\template D:\work\my-plugin
 # 2. 改 main.py 和 plugin.json，然后检查（会运行插件）
-python plugins\tools\zhiyi_plugin_check.py check $env:USERPROFILE\zhiyi\plugins\my-plugin
-# 3. 设置 > 高级 > 实验性功能：自定义模型：打开开关，选插件，确认，应用
+python plugins\tools\zhiyi_plugin_check.py check D:\work\my-plugin
+# 3. 打成 zip（plugin.json 在最上层，文件名 = 插件 id；现成的 Python / PowerShell 代码见 plugins/template/AGENTS.md），
+#    设置 > 模型 > 已安装的模型 > 导入… 选这个 zip；在“使用哪个模型”里为某个场景选中插件，确认，应用
 ```
 
-数据文件夹改过的用户，插件放在 `<数据文件夹>\zhiyi\plugins\`。改了 `plugin.json` 要重新确认；改了插件的任何
-文件后在设置里点“重新加载”。日志在插件文件夹的 `plugin.log`。
+设置里只能导入 zip；想用文件夹的话，自己放进 `%USERPROFILE%\zhiyi\plugins\<id>\`（数据文件夹改过的用户是
+`<数据文件夹>\zhiyi\plugins\<id>\`）再点“重新加载”。确认覆盖插件文件夹里的每个文件：改了任何文件（脚本、
+模型、`plugin.json`）都要重新确认，所以插件运行时不能往自己的文件夹里写（写到 `initialize` 给的 `data_dir`）。
+改完在设置里点“重新加载”，或重新导入同名的 zip 来更新。日志在 `%LOCALAPPDATA%\zhiyi\plugin-data\<id>\plugin.log`。
 
-最小的选词插件：
+最小的选词插件（组句同理，方法名换成 `compose`，候选是整句；组句还可以返回自己写的整句，见 `plugins/template/main.py`）：
 
 ```python
 import zhiyi_plugin
@@ -58,8 +67,12 @@ zhiyi_plugin.run(MyPlugin())
 几条要紧的规则：
 
 - 标准输出只能写协议消息。辅助模块在 `run()` 里把 `print` 和原生库的输出转到日志；大的库放在 `setup()` 里 import。
-- 想保持内置结果就返回 `None`。只给部分候选打分时，只有打了分的候选能排到第一位。
-- 没有速度限制：先显示内置结果，插件答复后刷新。只有启动超过 120 秒或 60 秒毫无答复才会被结束。
+- 想保持默认顺序就返回 `None`（选了插件的场景没有内置模型顶替：选词、组句按词库顺序，联想不显示）。只给部分候选打分时，只有打了分的候选能排到第一位。
+- 联想返回对象列表：`[{"text": "很好", "p": 0.31}, {"text": "不错"}]`（`p` 可选，辅助模块的 `Word("很好", 0.31)` 也行）。
+- 英文单词补全也走 `rank`：`request.scheme == "english"`（`request.is_english`），`request.input` 是打的字母，没有 `pinyin`；有分数的候选稳定地按分数排到前面，没分数的跟在后面。不会处理的 scheme 返回 `None`，不要报错。
+- 组句的 `sentences`：插件自己写的整句，知意逐个检查读音，和拼音对不上的丢掉；`plugin.json` 里写 `"generate": true`；只有最好的 5 个整句留在前面，提示没有分数时排在你写的句子后面。
+- 选词、组句、联想没有速度限制：先显示默认顺序，插件答复后刷新。只有启动超过 120 秒或 60 秒毫无答复才会被结束。翻译和语音插件有各自的
+  `timeout_ms`（见协议 7.1、7.4）。
 - 示例和文档里不要用 `python -I`：它会让 Python 忽略 `PYTHONUTF8` 等环境变量，也让它导入不到插件文件夹里的模块。
 
 ## 许可
@@ -73,15 +86,23 @@ Material for extending [Zhiyi IME](https://github.com/dd1000001000/zhiyi_ime): d
 templates, examples and tools.
 
 - **Model plugins** (experimental, off by default): a separate program the input method's service runs to
-  suggest next words and/or choose among candidates, speaking JSON-RPC over stdin/stdout. Read
+  suggest next words, reorder candidate words, score (or write) whole sentences, translate candidates for learning mode
+  (glosses) and/or recognise speech, speaking JSON-RPC over stdin/stdout. Word choice, sentence
+  composition and next words are independent: each uses either the built-in model or one plugin, and **a scenario with a plugin does not go through
+  the built-in model at all** (a plugin that cannot answer leaves the default order, and no next words; English word completion is part of word choice: a `rank` plugin is asked with `scheme` `"english"`, and abstains with `None` on schemes it does not handle).
+  Translation and voice each have a row with a built-in model, a plugin or "Not used" (section 7 of the protocol). Read
   [plugins/docs/protocol.en.md](plugins/docs/protocol.en.md), copy `plugins/template`, check it with
-  `python plugins/tools/zhiyi_plugin_check.py check <folder>` (this runs the plugin), then turn it on under
-  Settings > Advanced. `plugins/python/zhiyi_plugin.py` is a standard-library helper.
+  `python plugins/tools/zhiyi_plugin_check.py check <folder>` (this runs the plugin), zip it (`plugin.json` at
+  the top level of the zip) and import the zip under Settings > Models > Installed models > Import… (zip only), then choose it for a
+  scenario under Settings > Models > Which model to use. The consent covers every file of the plugin's folder: any change asks again, so a plugin writes
+  only into the `data_dir` it is given, never into its own folder. You can also hand the whole `plugins/template` folder to an AI coding agent and say "connect my
+  model to Zhiyi IME": its `AGENTS.md` (Chinese) tells the agent how. `plugins/python/zhiyi_plugin.py` is a standard-library helper.
 - **Skins**: `skills/zhiyi-skin/` and `skins/`.
-- **AI agents**: see `skills/`.
+- **AI agents**: see `skills/`, and `plugins/template/AGENTS.md` for handing the plugin template to an agent.
 
-A plugin receives the codes, pinyin and candidate lists typed with it and the text before the caret, and
-runs with the user's rights. Zhiyi does not review third-party plugins and promises nothing for them.
+A plugin receives the codes, pinyin and candidate lists typed with it, a translation plugin the candidate
+words to translate, a voice plugin the microphone recording; the text before the caret is sent as each row's
+Context number in Settings > Models says (0 = none; voice gets none). It runs with the user's rights. Zhiyi does not review third-party plugins and promises nothing for them.
 
 Apache-2.0. Third-party software and models used by the examples have their own licences and are not
 included.
