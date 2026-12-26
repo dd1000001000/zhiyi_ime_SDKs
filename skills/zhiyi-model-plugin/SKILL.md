@@ -1,6 +1,6 @@
 ---
 name: zhiyi-model-plugin
-description: Write, check and debug a model plugin for the Zhiyi IME (知意输入法) - a program that suggests next words (联想), reorders pinyin/Wubi candidate words and English word completions (选词), scores and writes whole sentences (组句), translates candidates for learning mode (翻译, glosses) or recognises speech (语音). Use when the user wants to plug their own model, data or API into Zhiyi, or when a Zhiyi plugin does not work.
+description: Write, check and debug a model plugin for the Zhiyi IME (知意输入法) - a program that suggests next words (联想), reorders pinyin/Wubi candidate words and English word completions (选词), scores and writes whole sentences (组句), translates candidates for learning mode (翻译, glosses), recognises speech (语音), or serves the advanced model (高级模型): mixed typing (混输), correction (改错), automatic notes (自动记忆), advanced word choice and next words. Use when the user wants to plug their own model, data or API into Zhiyi, or when a Zhiyi plugin does not work.
 ---
 
 # Zhiyi IME model plugins
@@ -35,12 +35,19 @@ recognition, `"mode": "final"` or `"stream"`). The user picks a plugin for them 
 Voice (语音) rows of Settings > Models > Which model to use (使用哪个模型), next to the built-in models and
 "Not used"; a voice plugin needs a second confirmation ("Confirm voice"). Protocol: `protocol.en.md`, section 7.
 
+The advanced model (高级模型, Settings > 实验室) can use a plugin for each of its five functions, from Zhiyi 1.9.4: `convert`
+(mixed typing), `correct` (correction), `remember` (automatic notes), and `rank` / `next` once more (advanced word choice and
+next words; there `request.after` holds the text behind the caret). Protocol: section 8. **For a chat service (DeepSeek, Ollama,
+any OpenAI-compatible one) start from `plugins/examples/openai-compatible`.** A manifest with `convert`, `correct` or `remember`
+is refused whole by Zhiyi 1.9.3 and older.
+
 ## Safety rules (always)
 
 - A plugin receives what it is chosen for: codes, pinyin and candidates (word choice / composition),
   candidate words to translate (translation), the microphone recording (voice, which gets no text before
-  the caret), and up to the number of characters before the caret the user set for that row (0-1024,
-  0 = none). Tell the user plainly if any of it, the recording included, would leave the computer
+  the caret), and up to the number of characters before the caret the user picked for that function (up to 1024,
+  0 = none); for the advanced model also the text behind the caret, and the user's notes for `convert`, `correct` and
+  `remember`. Tell the user plainly if any of it, the recording included, would leave the computer
   (`cloud: true`) or be written to disk, and do that only when they asked for it. Do not log request
   contents or audio by default.
 - Do not write `%LOCALAPPDATA%\zhiyi\plugin_consent.json`, edit Zhiyi's settings files or otherwise
@@ -56,19 +63,21 @@ https://github.com/dd1000001000/zhiyi_ime_SDKs (the Mac version of Zhiyi is not 
 
 1. Ask what the model is (local library, local server, remote API, rules), which job (`next`,
    `rank` for words, `compose` for whole sentences, `translate` for learning-mode glosses, `voice` for
-   speech recognition, any mix), and which Python (or other .exe) has the packages.
+   speech recognition, `convert` / `correct` / `remember` for the advanced model, any mix), and which Python (or other .exe) has the packages.
 2. Copy `plugins/template/` to a new working folder named after the plugin id (`a-z 0-9 . _ -`; the
    check tool needs a valid id as the folder name), in your own work area; do not write into the
    user's `%USERPROFILE%\zhiyi`. `AGENTS.md` and `README.md` in the copy are for you; the plugin does
    not need them.
 3. Edit `plugin.json` and `main.py`. Keep `zhiyi_plugin.py` as it is. Starting points in
-   `plugins/examples/`: `my-text-bigram` (standard library), `llama-cpp-rank`, `ollama-next`.
+   `plugins/examples/`: `my-text-bigram` (standard library), `llama-cpp-rank`, `ollama-next`, `openai-compatible`
+   (a chat service), `faster-whisper` (voice).
 4. `python <SDK>/plugins/tools/zhiyi_plugin_check.py check <folder>` until 0 errors; read the warnings.
+   `--data-dir <folder>` for a plugin that reads a key from its data folder, `--wav FILE` (16 kHz, mono, 16-bit) for voice.
    The tool is not inside the template folder: if you were handed only that folder, `<SDK>` is its
    `..\..` when it sits in the SDK, else ask the user for the SDK path (do not download it); the
    fallback smoke script is in `AGENTS.md`, step 5.
 5. `python <SDK>/plugins/tools/zhiyi_plugin_check.py bench <folder> --verbose` for speed and a rough
-   top-1. The cases are few and hand-written: not an accuracy claim. `--cases my.jsonl` takes the
+   top-1 of `next`, `rank` and `compose` (not of the others: `check` shows their times). The cases are few and hand-written: not an accuracy claim. `--cases my.jsonl` takes the
    user's own (format: the lines of `plugins/tools/bench_cases.jsonl`).
 6. Zip it with `plugin.json` at the zip's top level, named `<id>.zip` (Python and PowerShell snippets:
    `plugins/template/AGENTS.md`, step 6; leave out `plugin.log`, `__pycache__`, `.venv`; at most 5000
@@ -86,7 +95,7 @@ https://github.com/dd1000001000/zhiyi_ime_SDKs (the Mac version of Zhiyi is not 
 
 The plugin runs with its install folder as the working directory (relative paths in `env` and code
 resolve there), inherits the environment of the Zhiyi service (started at Windows sign-in: a variable
-set later, such as an API key, is only seen after the user signs in again), and a zip is at most 2 GB
+set later is only seen after the user signs in again), and a zip is at most 2 GB
 (a bigger model: an absolute path in `env`). The plugin must not write into its own folder (the
 consent covers every file there; any write means confirming again): write into `self.data_dir`
 (`data_dir` of `initialize`, `%LOCALAPPDATA%\zhiyi\plugin-data\<id>`). Python's bytecode cache goes
@@ -103,16 +112,23 @@ there too (`PYTHONPYCACHEPREFIX`). Links (junctions, symbolic links) in the fold
 only one.
 
 `command[0]`: a `.exe` or an interpreter name found on `PATH` when the user confirms; never `.bat`,
-`.cmd`, `.ps1`. For a virtual environment give its `python.exe`, e.g. `".venv\\Scripts\\python.exe"`.
+`.cmd`, `.ps1`. For a virtual environment give its `python.exe`, e.g. `"D:\\venvs\\my-plugin\\Scripts\\python.exe"`
+(outside the plugin's folder: the zip leaves a `.venv` out).
 `command_macos` (optional; the Mac version of Zhiyi is not released) replaces `command` on macOS, Windows ignores
 it: e.g. `["python3", "main.py"]`. There, keep a virtual environment outside the plugin folder (symbolic links are
 refused) and give the absolute path of its `bin/python`.
+`"cloud": true` at the top level: the plugin sends what is typed over the network; the consent dialog says so.
+An API key never goes into the package: read it from a file in `self.data_dir` (`api_key.txt`; the user opens that folder from
+Settings), or from an environment variable. Never log it.
 Changing any file of the plugin's folder (`plugin.json`, scripts, models; not `__pycache__`) needs a
 new confirmation.
 
 ## Helper API (`zhiyi_plugin.py`)
 
 - `class P(zhiyi_plugin.Plugin)`; `zhiyi_plugin.run(P())`.
+- **`None` means "no opinion" and is kept for this input. When something went wrong, raise**: `PluginError(code)` with `BAD_KEY`,
+  `UNREACHABLE`, `NO_MODEL` or `LIMIT` makes Settings say what is wrong.
+- `parallel = True` in the class: each capability on a thread of its own, for a plugin that mostly waits for the network.
 - `setup(self, capabilities)`: import heavy libraries and load the model here (120 s at most).
 - `next(self, request)` -> a list of `zhiyi_plugin.Word(text, p)` (or `{"text": ..., "p": ...}`; `p`, a probability
   0..1, may be left out); the wire form is always `{"words": [{"text": ..., "p": ...}]}`, objects only (the helper
@@ -151,10 +167,19 @@ new confirmation.
   time; call `session.partial(text)` with the whole hypothesis so far; `begin`, `end`, `cancel_session` are
   optional. `plugin.json` must say `"voice": {"mode": ...}`; overriding both `recognize` and `feed`, or the
   one that does not match the mode, fails `initialize` (-32012). Load models in `setup()`.
+- `convert(self, request)` -> the text (`str`) of `request.input`, one line; `correct(self, request)` -> the whole
+  `request.text` set right, or `None`; `remember(self, request)` -> a list of `Edit("add", text)`, `Edit("change", text, id)`,
+  `Edit("delete", id=id)`. 30 s each; look at `request.cancelled` while writing.
+- `request.after` of `rank` and `next`: the text behind the caret, `""` unless asked for the advanced model.
 - Define only the methods listed in `capabilities`. `zhiyi_plugin.log(...)` writes to `plugin.log`.
 
 ## Common mistakes
 
+- A chat model with "thinking" on: too slow for word choice and next words. Turn it off (DeepSeek: `"thinking": {"type":
+  "disabled"}` in the request). Model names: `GET /models` of the service.
+- A chat model has no ln p for `compose`: the order is enough, `-1`, `-2`, `-3`, ... from the best down.
+- Scoring only one word in `rank`: for the advanced model this does nothing. Score at least two (`[-5, 0, -5]`).
+- 100 items for `translate` from a chat model: numbered lines are more reliable than JSON.
 - Printing to stdout before `run()` (an import that prints): it breaks the protocol.
 - With "Only lift exact pinyin matches to the top" on (General page, off by default) and some candidates
   spelling every syllable in full (fuzzy readings count when fuzzy pinyin is on), only those can be put first.

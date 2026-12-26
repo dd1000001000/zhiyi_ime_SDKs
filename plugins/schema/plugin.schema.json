@@ -64,7 +64,7 @@
       }
     },
     "capabilities": {
-      "description": "next 联想, rank 选词, compose 组句, translate (glosses in learning mode), voice (speech recognition, mode final or stream). A name the host does not know makes the manifest invalid.",
+      "description": "next 联想, rank 选词, compose 组句, translate (glosses in learning mode), voice (speech recognition, mode final or stream); for the advanced model, from Zhiyi 1.9.4: convert 混输, correct 改错, remember 自动记忆 (its word choice and next words are rank and next). A name the host does not know is left out; one it knows is needed. Zhiyi 1.9.3 and older refuse the whole manifest for an unknown name.",
       "type": "array",
       "minItems": 1,
       "items": {
@@ -73,7 +73,10 @@
           "rank",
           "compose",
           "translate",
-          "voice"
+          "voice",
+          "convert",
+          "correct",
+          "remember"
         ]
       }
     },
@@ -87,6 +90,11 @@
     },
     "generate": {
       "description": "true: my compose answers may carry \"sentences\" (whole sentences I wrote); ask me even when the default composer made only one sentence. Composition only.",
+      "type": "boolean",
+      "default": false
+    },
+    "cloud": {
+      "description": "The plugin sends what is typed over the network, for whatever capability; the consent dialog says so (Zhiyi 1.9.4 or newer, older ones ignore it). Only a statement: the host does not check it.",
       "type": "boolean",
       "default": false
     },

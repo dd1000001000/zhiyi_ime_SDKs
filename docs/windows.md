@@ -48,6 +48,11 @@ python plugins\tools\zhiyi_plugin_check.py check D:\work\my-plugin
 - 插件只继承标准输入、输出、错误这三个句柄；它以你的账户权限运行。
 - 确认记录里的本机标识是 Windows 本机标识。
 
+## 密钥和环境变量
+
+- 密钥放在插件数据文件夹里的一个文件，如 `api_key.txt`。在“设置 > 模型”里选中插件，点“打开插件数据文件夹”就能找到。
+- 知意的后台服务在登录 Windows 时启动。之后新设的环境变量它看不到，要重新登录。
+
 ## 皮肤工具和字体
 
 皮肤需要知意 1.8.0 或更新版本。`zhiyi-skin.exe` 和 `zhiyi-server.exe` 装在一起，文件夹随版本变化：
@@ -113,6 +118,12 @@ Arguments are quoted by the `CommandLineToArgvW` rules. `command_macos` is ignor
 - Child processes are in the same job object and end with the plugin.
 - Only the three standard handles are inherited; the plugin runs with your account's rights.
 - The machine identifier in the consent record is the Windows machine identifier.
+
+### Keys and environment variables
+
+- Put a key into a file in the plugin's data folder, e.g. `api_key.txt`. Select the plugin in Settings > Models and click "Open plugin
+  data folder" to get there.
+- Zhiyi's background service starts when you sign in to Windows. It does not see an environment variable set later: sign in again.
 
 ### Skin tool and fonts
 

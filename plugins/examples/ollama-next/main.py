@@ -13,6 +13,7 @@ import json
 import os
 import re
 import time
+import urllib.error
 import urllib.request
 
 import zhiyi_plugin
@@ -60,7 +61,9 @@ class OllamaNext(zhiyi_plugin.Plugin):
         except OSError as error:  # Ollama is not running, or has no such model
             zhiyi_plugin.log("Ollama:", error)
             if not words:
-                return None  # no next words (there is no built-in fallback)
+                # An error, not None: Settings then says what is wrong.
+                missing = isinstance(error, urllib.error.HTTPError) and error.code == 404
+                raise zhiyi_plugin.PluginError(zhiyi_plugin.NO_MODEL if missing else zhiyi_plugin.UNREACHABLE)
         return [zhiyi_plugin.Word(word) for word in words]  # no probability: Ollama gives none here
 
 

@@ -41,6 +41,15 @@ match it (initialize fails with MODE_MISMATCH otherwise):
 
 Load models in setup() for both. raise PluginError(NO_SPEECH) when nothing was said.
 
+The advanced model's functions (Zhiyi 1.9.4 or newer; protocol.md, section 8): override
+convert(self, request), correct(self, request) and/or remember(self, request). They write longer
+texts, so look at request.cancelled while you do. rank() and next() serve its word choice and next
+words too; there request.after holds the text behind the caret.
+
+Requests are handled one at a time, in order. A plugin that mostly waits (for a web service) sets
+`parallel = True` in its class: then each capability gets a thread of its own, and a slow convert()
+does not hold up rank(). Its methods must be safe to call from several threads.
+
 Standard output belongs to the protocol. run() keeps a private copy of it and points the
 process's own standard output at standard error, so that print(), native libraries and child
 processes end up in plugin.log instead of breaking the protocol. Anything printed before run()
@@ -54,6 +63,7 @@ import contextlib
 import json
 import math
 import os
+import queue
 import sys
 import tempfile
 import threading
@@ -61,7 +71,7 @@ import time
 import traceback
 import wave
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import Callable, List, Optional
 
 PROTOCOL = 0
 
@@ -74,6 +84,11 @@ NO_SPEECH = -32010       # voice: nothing was said
 LANGUAGE = -32011        # voice: the language asked for is not supported
 MODE_MISMATCH = -32012   # voice: the class does not match plugin.json's "voice.mode" (initialize)
 CANCELLED = -32800       # the host cancelled the request
+# A model behind a service: Settings says in words what is wrong (Zhiyi 1.9.4 or newer).
+BAD_KEY = -32020         # the key is missing or wrong
+UNREACHABLE = -32021     # the service cannot be reached
+NO_MODEL = -32022        # the service has no model of that name
+LIMIT = -32023           # out of credit, or too many requests
 
 _MAX_TEXT_BYTES = 2047   # a recognised text or a partial is cut to this many UTF-8 bytes (as the host)
 _MAX_ITEMS = 100         # a translate request's items
@@ -104,6 +119,7 @@ class NextRequest:
     lang: str      # "zh" or "en"
     context: str   # the text before the caret (may be empty); line breaks are "\n"
     count: int     # how many words are shown at most (1..10)
+    after: str = ""  # the text behind the caret; only when asked for the advanced model
 
 
 @dataclass
@@ -119,6 +135,7 @@ class RankRequest:
     pinyin: str    # its full pinyin ("gong'shi") when known; empty for Wubi and English
     context: str   # the text before the caret (may be empty); line breaks are "\n"
     candidates: List[Candidate] = field(default_factory=list)
+    after: str = ""  # the text behind the caret; only when asked for the advanced model
 
     @property
     def is_english(self) -> bool:
@@ -173,6 +190,55 @@ class Translation:
     alternatives: Optional[list] = None
 
 
+@dataclass
+class ConvertRequest:
+    """A line typed in 混输 (pinyin, English and numbers mixed), to be written as text."""
+    scheme: str    # "pinyin", "jyutping" or "english" (nothing Chinese in it)
+    script: str    # "hans" (Simplified) or "hant" (Traditional)
+    input: str     # "wo jin tian  yao qu  Starbucks": one space between syllables, two where the
+                   # user typed a space; a tone, when typed, is a digit ("ni3 hao3"); v is ü
+    context: str = ""   # the text before the caret; do not write it again
+    after: str = ""     # the text behind the caret
+    words: List[str] = field(default_factory=list)   # words of the user's own with these readings
+    notes: List[str] = field(default_factory=list)   # the user's notes (记忆), when that is on
+    cancelled: threading.Event = field(default_factory=threading.Event)
+
+
+@dataclass
+class CorrectRequest:
+    """A piece of text to set right."""
+    script: str
+    text: str
+    context: str = ""   # before and behind the piece, for reference only
+    after: str = ""
+    words: List[str] = field(default_factory=list)
+    notes: List[str] = field(default_factory=list)
+    cancelled: threading.Event = field(default_factory=threading.Event)
+
+
+@dataclass
+class Note:
+    id: int              # counts in this request only
+    text: str
+    locked: bool = False  # may not be changed or deleted
+
+
+@dataclass
+class RememberRequest:
+    """What was typed in 混输 lately, and up to 8 notes there are already."""
+    text: str
+    notes: List[Note] = field(default_factory=list)
+    cancelled: threading.Event = field(default_factory=threading.Event)
+
+
+@dataclass
+class Edit:
+    """One change of the notes: Edit("add", text), Edit("change", text, id), Edit("delete", id=id)."""
+    op: str
+    text: Optional[str] = None
+    id: Optional[int] = None
+
+
 def _wav_folder(data_dir: str) -> str:
     """Where wav_path() writes: <data_dir>/voice-tmp, never the plugin's own folder."""
     base = data_dir or os.path.join(tempfile.gettempdir(), "zhiyi-plugin")
@@ -218,6 +284,8 @@ class Audio:
     reason: str = ""              # "user", "pause" (auto-stop) or "max" (the length limit)
     cancelled: threading.Event = field(default_factory=threading.Event)
     data_dir: str = ""
+    # audio.progress(): still working, for a model that takes long. Only shown, it extends no deadline.
+    progress: Callable[[], None] = lambda: None
 
     def samples(self) -> array.array:
         """The samples as array('h')."""
@@ -265,6 +333,11 @@ class Session:
             params["stable"] = int(stable)
         self._send({"jsonrpc": "2.0", "method": "voice.partial", "params": params})
 
+    def progress(self) -> None:
+        """Still working, for a model that takes long: only shown, it extends no deadline."""
+        if self._send is not None:
+            self._send({"jsonrpc": "2.0", "method": "voice.progress", "params": {"session": self.id}})
+
     def samples(self) -> array.array:
         """All the samples received so far, as array('h')."""
         return _samples_of(bytes(self._pcm))
@@ -282,12 +355,14 @@ class Plugin:
     # older Zhiyi. Never write into the plugin's own folder: the user's consent covers every file
     # there, and any change means asking the user again.
     data_dir: str = ""
+    # True: each capability is served on a thread of its own (see the top of this file).
+    parallel: bool = False
 
     def setup(self, capabilities: List[str]) -> None:
         """Called once, while the host waits for "initialize" (up to 120 s).
 
         `capabilities` holds what the user lets this plugin do: any of "next", "rank",
-        "compose", "translate" and "voice".
+        "compose", "translate", "voice", "convert", "correct" and "remember".
         """
 
     def next(self, request: NextRequest):
@@ -298,7 +373,7 @@ class Plugin:
         word without p is not filtered). A plain str and a (text, p) tuple are taken too. Whatever
         you return, the helper puts objects on the wire: {"words": [{"text": ..., "p": ...}]}.
         [] and None both mean "show none": the built-in model is not a fallback for a scenario
-        served by a plugin.
+        served by a plugin. When something went wrong (no connection), raise instead.
         """
         raise NotImplementedError
 
@@ -308,7 +383,12 @@ class Plugin:
 
         None means "no opinion": the default (dictionary) order stays. A None entry means no
         opinion on that candidate, and only candidates with a score can then be moved to the
-        first place. Word choice only reorders the words; it cannot add one.
+        first place. Word choice only reorders the words; it cannot add one. "No opinion" is kept
+        for this input: when something went wrong (no connection), raise instead.
+
+        Score at least two words. For the advanced model the scores are averaged with another
+        model's over the words both scored: a single score says nothing there. To pick just one,
+        answer [-5, 0, -5], not [None, 0, None].
 
         English: the same method is asked to order English word completions, with
         request.scheme == "english", request.input the typed letters, request.pinyin empty and the
@@ -343,6 +423,22 @@ class Plugin:
         """Glosses for request.items, a list of the same length and order: a str, a Translation or
         None. None means "this word has no translation into that language" for sure; a passing
         failure (a network error, a rate limit) must raise instead, so that it is asked again."""
+        raise NotImplementedError
+
+    def convert(self, request: ConvertRequest):
+        """混输: the text the line request.input stands for (a str of 1..1024 characters, no line
+        breaks), without request.context. Keep English, numbers and code as they are. None, or an
+        exception: Zhiyi keeps the sentence of its own composer."""
+        raise NotImplementedError
+
+    def correct(self, request: CorrectRequest):
+        """改错: the whole piece set right (a str of 1..2048 characters), or None when nothing needs
+        changing. Zhiyi shows the changes, and the user decides."""
+        raise NotImplementedError
+
+    def remember(self, request: RememberRequest):
+        """自动记忆: a list of Edit (or {"op": ..., "id": ..., "text": ...}), at most 16; [] or None for
+        nothing to note. A text has 4..256 characters. Zhiyi checks each edit and may drop it."""
         raise NotImplementedError
 
     def recognize(self, audio: Audio):
@@ -497,12 +593,12 @@ def _sentences(items) -> list:
             try:
                 text, score = item
             except (TypeError, ValueError):
-                log("compose: a sentence was dropped (not a pair)")
+                log("compose: a sentence was dropped (not a pair)")  # never the text: it was typed
                 continue
         number = not isinstance(score, bool) and hasattr(score, "__float__")  # NumPy scalars too
         score = _number(score) if number else None
         if not isinstance(text, str) or score is None or _bad_text(text) or text in seen:
-            log("compose: a sentence was dropped (text, score, length or repeat): %r" % (text,))
+            log("compose: a sentence was dropped (text, score, length or repeat)")
             continue
         seen.add(text)
         out.append({"text": text, "score": score})
@@ -535,7 +631,8 @@ def _scored(plugin: Plugin, method: str, params: dict):
                           input=params.get("input", ""),
                           pinyin=params.get("pinyin", ""),
                           context=_newlines(params.get("context", "")),
-                          candidates=candidates)
+                          candidates=candidates,
+                          after=_newlines(params.get("after", "")))
     answer = getattr(plugin, method)(request)
     if method == "compose":
         return _composed(answer, len(candidates))
@@ -579,7 +676,7 @@ def _recognized(text) -> dict:
     return {"text": "" if text is None else _cut(str(text))}
 
 
-def _recognize(plugin: Plugin, params: dict) -> dict:
+def _recognize(plugin: Plugin, params: dict, cancelled: threading.Event, progress) -> dict:
     pcm = _pcm(params)
     if params.get("samples") != len(pcm) // 2:
         raise PluginError(_FAILED, "the number of samples does not match")
@@ -587,7 +684,7 @@ def _recognize(plugin: Plugin, params: dict) -> dict:
     audio = Audio(pcm=pcm, language=params.get("language", "auto"),
                   itn=itn if isinstance(itn, bool) else None,
                   sample_rate=int(params.get("sample_rate", 16000)), reason=params.get("reason", ""),
-                  data_dir=plugin.data_dir)
+                  cancelled=cancelled, data_dir=plugin.data_dir, progress=progress)
     return _recognized(plugin.recognize(audio))
 
 
@@ -617,22 +714,74 @@ def _translation(item, alternatives=True):
     return out if len(out) > 1 else item.text
 
 
-def _translate(plugin: Plugin, params: dict) -> dict:
+def _translate(plugin: Plugin, params: dict, cancelled: threading.Event) -> dict:
     items = [TranslateItem(item.get("text", ""), item.get("source", "zh"), item.get("target", "en"))
              for item in (params.get("items") or [])[:_MAX_ITEMS]]
     answer = plugin.translate(TranslateRequest(context=_newlines(params.get("context", "")),
-                                               items=items))
+                                               items=items, cancelled=cancelled))
     if answer is None or len(answer) != len(items):
         # A wrong length is a failure, not "no translation" (that is a None per item).
         raise PluginError(_FAILED, "translate must answer one item per item")
     return {"translations": [_translation(item) for item in answer]}
 
 
+def _around(params: dict, cancelled: threading.Event) -> dict:
+    """The members ConvertRequest and CorrectRequest have in common."""
+    return {"script": params.get("script", "hans"), "context": _newlines(params.get("context", "")),
+            "after": _newlines(params.get("after", "")), "words": list(params.get("words") or []),
+            "notes": list(params.get("notes") or []), "cancelled": cancelled}
+
+
+def _written(text):
+    """The result of convert and correct: {"text": ...} or None."""
+    if text is None:
+        return None
+    if not isinstance(text, str):
+        raise TypeError("the text must be a str or None")
+    return {"text": text}
+
+
+def _convert(plugin: Plugin, params: dict, cancelled: threading.Event):
+    return _written(plugin.convert(ConvertRequest(
+        scheme=params.get("scheme", "pinyin"), input=params.get("input", ""), **_around(params, cancelled))))
+
+
+def _correct(plugin: Plugin, params: dict, cancelled: threading.Event):
+    return _written(plugin.correct(CorrectRequest(
+        text=_newlines(params.get("text", "")), **_around(params, cancelled))))
+
+
+def _edit(edit) -> dict:
+    """The wire form of one change of the notes."""
+    if isinstance(edit, dict):
+        edit = Edit(edit.get("op"), edit.get("text"), edit.get("id"))
+    if not isinstance(edit, Edit):
+        raise TypeError("an edit must be an Edit or a dict")
+    out = {"op": edit.op}
+    if edit.id is not None:
+        out["id"] = edit.id
+    if edit.text is not None:
+        out["text"] = edit.text
+    return out
+
+
+def _remember(plugin: Plugin, params: dict, cancelled: threading.Event) -> dict:
+    notes = [Note(note.get("id"), note.get("text", ""), bool(note.get("locked", False)))
+             for note in params.get("notes") or []]
+    edits = plugin.remember(RememberRequest(text=_newlines(params.get("text", "")), notes=notes,
+                                            cancelled=cancelled))
+    return {"edits": [_edit(edit) for edit in edits or []]}
+
+
+# The methods that see `cancelled`; the others are never cancelled by the host.
+_CANCELLABLE = {"translate": _translate, "convert": _convert, "correct": _correct, "remember": _remember}
+
+
 def _sessions(plugin: Plugin) -> dict:
     """The stream state kept on the plugin: the current session and its counters."""
     state = vars(plugin).get("_zhiyi_voice")
     if state is None:
-        state = {"session": None, "samples": 0}
+        state = {"session": None, "samples": 0, "error": None}
         plugin._zhiyi_voice = state
     return state
 
@@ -640,7 +789,7 @@ def _sessions(plugin: Plugin) -> dict:
 def _begin(plugin: Plugin, params: dict, send) -> dict:
     state = _sessions(plugin)
     session = Session(params, send, plugin.data_dir)
-    state["session"], state["samples"] = session, 0
+    state["session"], state["samples"], state["error"] = session, 0, None
     plugin.begin(session)
     return {}
 
@@ -650,16 +799,25 @@ def _end(plugin: Plugin, params: dict) -> dict:
     session = state["session"]
     if session is None or session.id != str(params.get("session", "")):
         raise PluginError(_FAILED, "unknown session")
-    state["session"] = None
-    if params.get("total_samples") != state["samples"]:
-        raise PluginError(_FAILED, "audio was lost")
-    text = plugin.end(session)
+    try:
+        if state["error"] is not None:
+            raise state["error"]
+        if params.get("total_samples") != state["samples"]:
+            raise PluginError(_FAILED, "audio was lost")
+        text = plugin.end(session)
+    finally:
+        state["session"] = None
     return {"text": None if text is None else _cut(str(text))}
 
 
+def _log_failure(error: Exception) -> None:
+    """Where it failed, without the exception's message: that may hold what was typed."""
+    log("%s (its message is left out)\n%s" % (type(error).__name__, "".join(traceback.format_tb(error.__traceback__))))
+
+
 def handle_notification(plugin: Plugin, message: dict, send=None) -> None:
-    """A message of the host without an "id": voice.audio and voice.cancel ("stream" plugins);
-    "cancel" names a request this helper has already answered (one at a time), so it is ignored."""
+    """A message of the host without an "id": voice.audio and voice.cancel ("stream" plugins).
+    "cancel" is for run(), which knows the requests that are not answered yet."""
     method = message.get("method")
     params = message.get("params") or {}
     if method not in ("voice.audio", "voice.cancel") or not _defines(plugin, "feed"):
@@ -674,17 +832,22 @@ def handle_notification(plugin: Plugin, message: dict, send=None) -> None:
             session.cancelled.set()
             plugin.cancel_session(session)
             return
+        if state["error"] is not None:
+            return  # feed() failed: voice.end says so
         pcm = _pcm(params)
         session._pcm += pcm
         state["samples"] += len(pcm) // 2
         plugin.feed(session, pcm, int(params.get("offset", 0)), bool(params.get("speaking", False)))
-    except Exception:
-        traceback.print_exc()
+    except Exception as error:
+        _log_failure(error)
+        state["error"] = error if isinstance(error, PluginError) else PluginError(_FAILED, "feed failed")
 
 
-def handle(plugin: Plugin, message: dict, send=None) -> dict:
+def handle(plugin: Plugin, message: dict, send=None, cancelled=None) -> dict:
     """The reply to one request of the host (a message with an "id"). `send` writes a notification
-    (voice.partial) to the host."""
+    (voice.partial) to the host; `cancelled` is the Event the request's method gets."""
+    if cancelled is None:
+        cancelled = threading.Event()
     reply = {"jsonrpc": "2.0", "id": message.get("id")}
     method = message.get("method")
     try:
@@ -709,15 +872,19 @@ def handle(plugin: Plugin, message: dict, send=None) -> dict:
         elif method == "next" and _defines(plugin, "next"):
             request = NextRequest(lang=params.get("lang", "zh"),
                                   context=_newlines(params.get("context", "")),
-                                  count=int(params.get("count", 5)))
+                                  count=int(params.get("count", 5)),
+                                  after=_newlines(params.get("after", "")))
             words = plugin.next(request)
             reply["result"] = None if words is None else {"words": _words(words)}
         elif method in ("rank", "compose") and _defines(plugin, method):
             reply["result"] = _scored(plugin, method, params)
-        elif method == "translate" and _defines(plugin, "translate"):
-            reply["result"] = _translate(plugin, params)
+        elif method in _CANCELLABLE and _defines(plugin, method):
+            reply["result"] = _CANCELLABLE[method](plugin, params, cancelled)
         elif method == "voice.recognize" and voice_mode(plugin) == "final":
-            reply["result"] = _recognize(plugin, params)
+            def progress():
+                if send is not None:
+                    send({"jsonrpc": "2.0", "method": "voice.progress", "params": {"id": message.get("id")}})
+            reply["result"] = _recognize(plugin, params, cancelled, progress)
         elif method == "voice.begin" and voice_mode(plugin) == "stream":
             reply["result"] = _begin(plugin, params, send)
         elif method == "voice.end" and voice_mode(plugin) == "stream":
@@ -728,7 +895,10 @@ def handle(plugin: Plugin, message: dict, send=None) -> dict:
         reply.pop("result", None)
         reply["error"] = {"code": error.code, "message": error.message}
     except Exception as error:  # reported to the host; the plugin keeps running
-        traceback.print_exc()
+        if method == "initialize":
+            traceback.print_exc()
+        else:
+            _log_failure(error)
         reply.pop("result", None)
         reply["error"] = {"code": _FAILED, "message": type(error).__name__}
     return reply
@@ -741,9 +911,15 @@ def _encode(message: dict) -> bytes:
 
 def run(plugin: Plugin) -> None:
     """Serves the host until it says "shutdown" or closes standard input. Lines from the host have
-    no length limit (a whole recording is one line of up to about 12.2 MiB)."""
+    no length limit (a whole recording is one line of up to about 12.2 MiB).
+
+    A thread reads all the time, so that "cancel" gets through while a request is being worked on:
+    it sets the request's `cancelled` and answers it at once; what the method returns later is
+    dropped. A request cancelled before its turn never reaches the method."""
     reader, writer = claim_stdio()
     lock = threading.Lock()
+    messages = queue.Queue()  # from the reader; None = the end
+    waiting = {}              # id -> the `cancelled` Event of each request not answered yet
 
     def send(message: dict) -> bool:
         data = _encode(message)
@@ -757,7 +933,7 @@ def run(plugin: Plugin) -> None:
         except OSError:  # the host is gone
             return False
 
-    try:
+    def read() -> None:
         for line in iter(reader.readline, b""):
             try:
                 message = json.loads(line.decode("utf-8", "replace"))
@@ -766,17 +942,63 @@ def run(plugin: Plugin) -> None:
                 continue
             if not isinstance(message, dict):
                 continue
-            if "id" not in message:  # a notification
-                if message.get("method") == "shutdown":
-                    break
-                handle_notification(plugin, message, send)
-                continue
-            reply = handle(plugin, message, send)
-            if len(_encode(reply)) > _MAX_LINE:
-                log("a reply over 1 MB was not sent")
-                reply = {"jsonrpc": "2.0", "id": message["id"],
-                         "error": {"code": _FAILED, "message": "reply too long"}}
-            if not send(reply):
+            method, params = message.get("method"), message.get("params") or {}
+            if "id" in message:
+                waiting[message["id"]] = threading.Event()
+            elif method == "shutdown":
                 break
+            elif method == "cancel":
+                cancelled = waiting.pop(params.get("id"), None)
+                if cancelled is not None:  # else it is answered already
+                    cancelled.set()
+                    send({"jsonrpc": "2.0", "id": params["id"],
+                          "error": {"code": CANCELLED, "message": "cancelled"}})
+                continue
+            elif method == "voice.cancel":  # seen by a feed() or end() at work, too
+                session = _sessions(plugin)["session"]
+                if session is not None and session.id == str(params.get("session", "")):
+                    session.cancelled.set()
+            messages.put(message)
+        for cancelled in list(waiting.values()):  # nobody waits for them any more
+            cancelled.set()
+        messages.put(None)
+
+    def work(message: dict) -> None:
+        if "id" not in message:
+            handle_notification(plugin, message, send)
+            return
+        cancelled = waiting.get(message["id"])
+        if cancelled is None:
+            return  # cancelled before its turn
+        reply = handle(plugin, message, send, cancelled)
+        if len(_encode(reply)) > _MAX_LINE:
+            log("a reply over 1 MB was not sent")
+            reply = {"jsonrpc": "2.0", "id": message["id"],
+                     "error": {"code": _FAILED, "message": "reply too long"}}
+        if waiting.pop(message["id"], None) is not None:  # else cancelled meanwhile, and answered
+            send(reply)
+
+    def work_through(own: queue.Queue) -> None:
+        for message in iter(own.get, None):
+            work(message)
+
+    workers = {}  # with plugin.parallel: capability -> (its messages, its thread)
+    threading.Thread(target=read, daemon=True).start()
+    try:
+        for message in iter(messages.get, None):
+            if not plugin.parallel or message.get("method") == "initialize":
+                work(message)
+                continue
+            capability = str(message.get("method")).split(".")[0]  # all of voice.* in order
+            if capability not in workers:
+                own = queue.Queue()
+                thread = threading.Thread(target=work_through, args=(own,), daemon=True)
+                workers[capability] = (own, thread)
+                thread.start()
+            workers[capability][0].put(message)
+        for own, _ in workers.values():
+            own.put(None)
+        for _, thread in workers.values():
+            thread.join(1.0)  # the host waits about 2 s in all
     finally:
         plugin.close()

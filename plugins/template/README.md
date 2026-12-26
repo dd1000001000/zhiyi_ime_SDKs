@@ -14,6 +14,8 @@ zip，在“设置 > 模型 > 使用哪个模型”里场景的下拉框里选�
 5. “设置 > 模型 > 已安装的模型”里点“导入…”选这个 zip（设置里只能导入 zip，不能导入文件夹），在“使用哪个模型”里某个场景的下拉框里选中它并确认。
 
 翻译（`translate`）和语音（`voice`）插件也用这个模板写：见 AGENTS.md 第 5 节和协议第 7 节。
+高级模型的混输、改错、自动记忆（`convert`、`correct`、`remember`，需要知意 1.9.4）见 AGENTS.md 第 6 节和协议第 8 节；
+接聊天接口从 `examples/openai-compatible` 改起更快。
 
 平台差别（目录、命令查找、权限等）/ platform differences: https://github.com/dd1000001000/zhiyi_ime_SDKs
 （`docs/windows.md`、`docs/macos.md`）。
@@ -23,6 +25,6 @@ Hand this whole folder to an AI coding agent and say "connect my model to Zhiyi 
 `plugin.json` and `main.py`, checks the plugin and builds the zip. By hand: copy the folder under the plugin id,
 edit `plugin.json` and `main.py`, check it with `zhiyi_plugin_check.py check <folder>` (run it with `python3` on macOS), zip it with `plugin.json` at the top
 level of the zip (Settings imports a .zip only), then Settings > Models > Installed models > Import…, choose it for a scenario
-under Settings > Models > Which model to use and confirm. Capabilities: next, rank (words; English word completion too, `request.scheme == "english"`, answer `None` for schemes you do not handle), compose (whole sentences), translate (learning-mode glosses) and voice (speech recognition; protocol section 7). Next words are `{"text": ..., "p": ...}` objects (`p` optional). A scenario with a plugin is served by the plugin alone: the built-in model
+under Settings > Models > Which model to use and confirm. Capabilities: convert, correct and remember (the advanced model, Zhiyi 1.9.4 or newer; protocol section 8), next, rank (words; English word completion too, `request.scheme == "english"`, answer `None` for schemes you do not handle), compose (whole sentences), translate (learning-mode glosses) and voice (speech recognition; protocol section 7). Next words are `{"text": ..., "p": ...}` objects (`p` optional). A scenario with a plugin is served by the plugin alone: the built-in model
 does not run for it and is no fallback (a plugin that cannot answer leaves the default order, and no next words). A compose plugin may also write
 sentences (`"generate": true`, return `{"sentences": [("text", score)]}`); Zhiyi drops any that do not read as the typed pinyin.

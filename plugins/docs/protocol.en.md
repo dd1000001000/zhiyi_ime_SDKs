@@ -3,8 +3,9 @@
 [中文](protocol.md)
 
 This describes what the input method's background service (the "host"; `zhiyi-server.exe` on Windows)
-actually does. Protocol 0 is experimental and may change incompatibly. It describes Zhiyi 1.8.0 for Windows
-(model plugins, all five capabilities, are new in 1.8.0 and need it or newer). Machine-readable formats are in
+actually does. Protocol 0 is experimental and may change incompatibly. It describes Zhiyi 1.9.4 for Windows.
+`next`, `rank`, `compose`, `translate` and `voice` need 1.8.0 or newer; the advanced model's `convert`, `correct` and `remember`
+(section 8), `cloud` at the top of the manifest and the fixed error codes need 1.9.4 or newer. Machine-readable formats are in
 [../schema/](../schema/); the user's view is in
 [docs/model-plugins.en.md](https://github.com/dd1000001000/zhiyi_ime/blob/main/docs/model-plugins.en.md).
 
@@ -51,7 +52,8 @@ ignored.
 | `description` | no | ≤ 2048 |
 | `command` | yes | 1 to 64 strings, each ≤ 4096; the first is the program |
 | `command_macos` | no | macOS only: replaces `command` there (same limits); Windows ignores it |
-| `capabilities` | yes | non-empty, from `"next"` (next words), `"rank"` (word choice), `"compose"` (sentence composition), `"translate"` (glosses) and `"voice"` (speech recognition), e.g. `["next","rank","compose"]`. A manifest with `"compose"` needs a Zhiyi version that has sentence composition; older ones refuse it. A name the host does not know makes the manifest invalid, and the message says a newer Zhiyi may be needed. `translate` and `voice`: section 7 |
+| `capabilities` | yes | non-empty, from `"next"` (next words), `"rank"` (word choice), `"compose"` (sentence composition), `"translate"` (glosses), `"voice"` (speech recognition), `"convert"` (mixed typing), `"correct"` (correction) and `"remember"` (automatic notes), e.g. `["next","rank","compose"]`. `translate` and `voice`: section 7; the last three: section 8. A name the host does not know is skipped; one it knows is needed. **Zhiyi 1.9.3 and older refuse the whole manifest for a name they do not know**: with any of the last three the plugin works in 1.9.4 or newer only |
+| `cloud` | no | boolean, default `false`. `true`: the plugin sends what is typed over the network, for whatever capability; the confirmation dialog says so. Only a statement, Zhiyi does not check it. Versions before 1.9.4 ignore it |
 | `voice` | with `"voice"` | an object; `mode` is required: `"final"` (non-streaming) or `"stream"` (streaming), see 7.2. The other keys: 7.1 |
 | `translate` | no | an object, read only with `"translate"`, see 7.1 |
 | `combine` | no | retired, new plugins do not write it. `"replace"` (default) or `"add"`. **Since v2 `add` is treated as `replace`**: the built-in model does not run for a scenario a plugin serves, so there are no built-in scores to add; the field is still accepted and checked but has no effect |
@@ -145,11 +147,11 @@ BOM allowed on the first line).
 - Request ids are increasing integers. Stale or unknown ids are ignored.
 - At most one request per capability is with the plugin at a time. With several capabilities on,
   **a `next`, a `rank`, a `compose`, a `translate` and a voice request (and `voice.audio`
-  notifications) may arrive before the first is answered**: handle them in order.
-- One plugin process handles them one after the other (the helper's loop is single-threaded): a very
+  notifications) may arrive before the first is answered**.
+- Answers may come in any order; the `id` says which is which. The helper handles requests one after the other: a very
   slow `compose` makes a `rank` for the same plugin wait. The 60 s hang timer starts again with every
-  answer, so nothing is killed by mistake. To run them side by side, use different plugins or your own
-  threads.
+  answer, so nothing is killed by mistake. A plugin that mostly waits for the network sets `parallel = True` in its class: then
+  each capability has a thread of its own.
 - Only the newest waiting request is kept: a slow plugin does not receive the ones in between.
 
 ### 4.1 initialize
@@ -163,7 +165,8 @@ BOM allowed on the first line).
 Settings). `data_dir` (new; missing with older versions of Zhiyi) is a folder the plugin may write in,
 already made; the plugin's own folder must not be written (see "Consent"). With `translate` or `voice`
 granted, `params.features` is `["cancel","voice.progress"]` (the host sends `cancel` notifications, 7.4,
-and accepts `voice.progress`, 7.2); with `voice`, `params.voice_mode` (7.2). Older plugins never see these
+and accepts `voice.progress`, 7.2); with `voice`, `params.voice_mode` (7.2). With only `convert`, `correct` or `remember`
+granted, `features` is `["cancel"]`. Older plugins never see these
 members. Answer with
 `result.protocol` = 0; an `error`, anything else, or an answer that is not valid UTF-8 is a failed start. Load
 your model here (within 120 s). When the choice changes the set, the process is stopped and started
@@ -182,9 +185,10 @@ recommendation model off too.
 
 | Parameter | Meaning |
 |---|---|
-| `lang` | `"zh"` or `"en"` |
-| `context` | the text before the caret, the committed word included; line breaks are `\n`. Exactly the last N code points, N being the next-words row's Context number in Settings > Models (0-1024, default 256; 0 = empty string). A program opened before the number was raised gives at most about 170 Chinese characters until it is restarted; may be empty |
+| `lang` | `"zh"` (Simplified and Traditional alike: write as the `context` is written) or `"en"` |
+| `context` | the text before the caret, the committed word included; line breaks are `\n`, and **there may be several lines: continue only the end of the last one**. At most N code points, N being the next-words row's Context number in Settings > Models (default 256); see 4.7. A program opened before the number was raised gives at most about 170 Chinese characters until it is restarted; may be empty |
 | `count` | how many words are shown at most (1 to 10: the candidates per page) |
+| `after` | **only when asked for the advanced model** (8.5): the text behind the caret, 128 characters at most, `""` when there is none |
 
 Answer:
 
@@ -203,6 +207,7 @@ Answer:
   plugin's answer and none are shown meanwhile: answer quickly.
 - An empty list (or nothing left after filtering), a `null`, missing or malformed `result`, an `error`, a timeout, a process that
   is not ready, a private box: no next words this time.
+- A passing problem (the service cannot be reached) must be an `error`, not `null`: Settings then says what is wrong (4.6).
 
 ### 4.3 rank
 
@@ -225,7 +230,7 @@ symbol input, U / V mode or the English candidates mixed into Chinese typing; th
 | `scheme` | `"pinyin"` (shuangpin included), `"wubi"` or `"english"` (English word completion, 4.3.1) |
 | `input` | the typed code (the shuangpin keys for shuangpin; the typed letters for `english`) |
 | `pinyin` | the full pinyin of the first candidate covering the whole code, syllables separated by `'`; empty for Wubi, and may be empty otherwise; **absent** for `english` |
-| `context` | the text before the caret (with what is already selected in this composition): exactly the last N code points, N being the word-choice row's Context number in Settings > Models (0-1024, default 128; 0 = empty string; `laya.context_chars` caps only the built-in model). **Line breaks may be `\r\n` or `\r`** (unlike `next`; the Python helper turns them into `\n`) |
+| `context` | the text before the caret (with what is already selected in this composition): at most N code points, N being the word-choice row's Context number in Settings > Models (default 128); see 4.7. **Line breaks may be `\r\n` or `\r`** (unlike `next`; the Python helper turns them into `\n`) |
 | `candidates` | the words covering the whole code and not pinned by the user, up to two pages by default, in the **default order** (dictionary / frequency), not an order made by the built-in model. `kind` is always `"word"` |
 
 Answer: `{"scores":[…]}`, one per candidate, higher is better.
@@ -255,6 +260,14 @@ pick is not reported as such, but committed text (picked words and phrases too) 
 Without an answer (not confirmed, crashed, timed out, `result: null`, an error) the candidates stay in the default order; the
 built-in model's order is never put in its place.
 
+**Two more things that matter:**
+
+- A `null` result is kept for this input and not asked again. A passing problem (the service cannot be reached) must be an `error`.
+- For the advanced model, your scores and those of the word-choice row's model on the Models page count half each, **averaged only
+  over the words both scored**. So score at least two words. To pick just one, answer `[-5, 0, -5]`, not `[null, 0, null]`.
+
+For the advanced model the request also has `after`: the text behind the caret, 128 characters at most, `""` when there is none (8.5).
+
 #### 4.3.1 English word completion (`scheme` `"english"`)
 
 English word completion is part of word choice: with a word-choice plugin chosen, the completions of the letters typed in English
@@ -271,7 +284,7 @@ Request (the format is fixed):
 |---|---|
 | `scheme` | `"english"` |
 | `input` | the letters typed so far, in the case the user typed them |
-| `context` | the text before the caret, as for pinyin word choice: exactly the word-choice row's Context number (0-1024, default 128) of code points (the built-in English model's 1.5 times does not apply to plugins); may be empty |
+| `context` | the text before the caret, as for pinyin word choice (the built-in English model's 1.5 times does not apply to plugins); may be empty |
 | `candidates` | the words Zhiyi lists for those letters (completions, and the best spelling correction), at least 2, up to about two pages; in the **default order** (word frequency), not an order made by the built-in model; `kind` is always `"word"`. In the list that is shown, the letters exactly as typed always stay first whatever their score; when they are themselves a dictionary word (for example `the`) they are also among `candidates` and may be scored, but that does not move them. Further spelling corrections are not sent: they follow the best correction, and a correction the user keeps picking may take the first place |
 
 **There is no `pinyin` member.** The answer is `{"scores":[…]}`, one per candidate, on the same scale as for word choice (logits or ln p,
@@ -326,7 +339,7 @@ one page either word choice or composition is asked, never both, also when one p
 | `scheme` | always `"pinyin"` (shuangpin included) |
 | `input` | the typed code (the shuangpin keys for shuangpin), 128 bytes at most; longer is not sent |
 | `pinyin` | the full pinyin of the first candidate covering the whole code, syllables separated by `'`. Only an approximation for mixed initials and full pinyin |
-| `context` | as in `rank` (same line-break rule), but N is the composition row's Context number (0-1024, default 128) |
+| `context` | as in `rank` (same line-break rule), but N is the composition row's Context number (default 128) |
 | `candidates` | the **hints**: the default composer's whole sentences (no model scored them), each covering the whole code and not pinned by the user, each at most 256 UTF-16 units (a longer one is left out and stays where it is). 1 to 16 (2 to 16 for a plugin that does not generate). `kind` is always `"sentence"` |
 
 There is no new request field: a plugin that writes sentences knows that it does.
@@ -345,6 +358,8 @@ There is no new request field: a plugin that writes sentences knows that it does
   WHOLE sentence for the whole typed input.
 - `scores` and `sentences` share **one scale**: the sum of the log-probabilities (ln p) of the characters, higher is better. Do not
   normalise by length.
+- A model that gives no probabilities (a chat service) may give just the order: `-1`, `-2`, `-3`, ... from the best down.
+- No member says Simplified or Traditional: write as the `candidates` are written.
 - No usable `scores` entry and no usable sentence is "no opinion" (the same as `result: null`).
 - Only composition reads `sentences`; a word-choice answer's is ignored. `combine` is ignored.
 - A hint equal to one of your sentences is merged into one (it counts as the hint): the hint takes the score of your `sentences` item
@@ -413,6 +428,39 @@ A notification (no `id`, no answer). Exit soon, as also when stdin ends.
   reload.
 - Any other error: this request failed, the process keeps running; only the code is noted in the
   status, never the message.
+- **The user sees errors** (from 1.9.4): typing goes on, the candidate window shows a line "⚠ plugin name: reason", and Settings says it too.
+  It goes with the next proper answer. A cancelled request (`-32800`), `null` and an answer that came too late are not errors. Next
+  words tell once for each outage; automatic notes tell in Settings only.
+- A plugin behind a remote service should use these codes, so that the user knows what to do; any other code only says that something went wrong:
+
+| Code | Meaning | Name in the SDK |
+|---|---|---|
+| `-32020` | the key is missing or wrong | `BAD_KEY` |
+| `-32021` | the service cannot be reached | `UNREACHABLE` |
+| `-32022` | the service has no such model | `NO_MODEL` |
+| `-32023` | out of credit, or too many requests | `LIMIT` |
+
+**A passing problem must be an error, never `null`.** For word choice and composition `null` means "no opinion": it is
+kept, and the same question is not asked again. An error is not kept.
+
+### 4.7 How the context is cut, and in which order to write a prompt
+
+`context` is cut the same way for every capability (from 1.9.4, for the built-in models too):
+
+- N, picked by the user, is 0 (an empty string), 32, 64, 128, 256, 512 or 1024. `context` has at most N code points.
+- **It is dropped in blocks**: when it is full, the first quarter goes at once, and then the start stays until it is full again. So it is
+  often somewhat shorter than N. Below 64 there are no blocks: the last N.
+- In another input box, or after a change further up, it is taken anew.
+
+So requests in a row begin alike, and a service or a local model can go on from what it has read (prefix caching). For that, write the
+prompt in this order:
+
+1. the fixed instructions. **Put nothing that changes in them**: a count, the time or candidates go to the end;
+2. `context`;
+3. the rest: `after`, the pinyin, the candidates, the count.
+
+With DeepSeek hits grow in steps of 128 tokens, and a prompt under about 256 tokens has none (measured 2026-12-26). What is hit costs much
+less, but the answer does not come noticeably sooner.
 
 ## 5. When nothing at all is sent
 
@@ -434,10 +482,12 @@ such (committed text shows up in later `context`).
 ## 6. Status
 
 The host writes `plugin_status.json` (where: platform notes):
-`{id: {state, last_error, calls, p50_ms, p95_ms, time}}` with `state` one of `idle`, `starting`,
+`{id: {state, last_error, calls, p50_ms, p95_ms, time}}` (`last_error` is empty again once it works), with `state` one of `idle`, `starting`,
 `running`, `stopping`, `restarting`, `disabled`, `needs_consent`, `invalid`. A running plugin whose consent was withdrawn also has `"consent_withdrawn": true` (it stops at the next reload). Optional
-members too: `timeout_restarts` (a count of recent timeout restarts, 7.4), `needs_voice_ack: true` (chosen for voice,
-the voice confirmation is missing) and `dropped_notifications` (a count, 7.2). It holds nothing that
+members too: `trouble` (which capability has a problem now, e.g. `{"rank":"key"}`; the reasons are `key`, `connect`, `model`, `quota`,
+`timeout`, `stopped`, `other`: 4.6), `timeout_restarts` (a count of recent timeout restarts, 7.4), `needs_voice_ack: true` (chosen for voice,
+the voice confirmation is missing), `dropped_notifications` (a count, 7.2) and `unused` (how many answers for the advanced model were
+not used, and why: 8.6). It holds nothing that
 was typed. "Settings > Models" shows it.
 
 ## 7. Translation and speech
@@ -478,6 +528,9 @@ names the mode and `cloud`). Older versions do not know the two names and find t
 | `translate.timeout_ms` | 10000 | whole number 1000-30000 |
 | `translate.cloud` | `false` | as `voice.cloud` |
 
+**The text of one recording is at most 2047 bytes, about 682 Chinese characters**; the rest is dropped, and the voice bar says so. Mind it
+with a large `max_seconds`: fast speech fills it in about three minutes.
+
 Settings offers the translation targets you list, plus any whose language pack is installed. The host does
 not filter requests by `sources` / `targets`, so answer `null` for a source or target you do not handle
 (never an error).
@@ -494,8 +547,8 @@ mono s16le (signed 16-bit little-endian), base64.
 | | non-streaming `"final"` | streaming `"stream"` |
 |---|---|---|
 | while recording | Zhiyi sends nothing | `voice.begin` (a request; answer `{}` when ready), then about every 100 ms a `voice.audio` notification (`session`, `seq`, `offset`, `speaking`, `pcm`; packets vary in size) |
-| when it ends | **one** request `voice.recognize`: `language`, `itn` (only with `voice.itn: true`), `sample_rate` 16000, `channels` 1, `format` `"s16le"`, `samples`, `reason` (`user`/`pause`/`max`), `pcm` = the **whole** recording | `voice.end` (a request: `session`, `total_samples`; sent only after `voice.begin` was answered) |
-| final text | the answer to `voice.recognize`, `{"text": "..."}` | the answer to `voice.end`, `{"text": "..."}`; `null` takes the last `voice.partial` |
+| when it ends | **one** request `voice.recognize`: `language`, `itn` (only with `voice.itn: true`), `sample_rate` 16000, `channels` 1, `format` `"s16le"`, `samples`, `reason` (`user`/`pause`/`max`), `pcm` = the **whole** recording | `voice.end` (a request: `session`, `total_samples`, `reason`; sent only after `voice.begin` was answered) |
+| final text | the answer to `voice.recognize`, `{"text": "..."}`; `null` and `""` both mean nothing heard | the answer to `voice.end`, `{"text": "..."}`; `null` takes the last `voice.partial`, `""` means nothing heard. With an error nothing is typed, and the partial text on the bar is dropped |
 | partial results | none | the notification `voice.partial {"session", "text"}` at any time: the **whole** hypothesis so far (a snapshot), drawn on the voice bar only |
 | cancel | notification `cancel {"id"}` | notification `voice.cancel {"session"}` |
 | in the SDK | override `recognize(self, audio)` | override `feed(self, session, pcm, offset, speaking)` and call `session.partial(text)` in it; `begin`, `end`, `cancel_session` are optional |
@@ -526,7 +579,7 @@ mono s16le (signed 16-bit little-endian), base64.
   (a 2 s burst); more is dropped (counted as `dropped_notifications` in the status); flooding for 10 s
   restarts the plugin (a timeout restart, 7.4).
 - Zhiyi turns line breaks, tabs, the other C0 control characters and U+2028/2029 of the answer's text into
-  spaces (a run of spaces becomes one, none at the ends), removes DEL, the C1 controls and the bidirectional controls, cuts it to 2047 bytes (on a character boundary), and commits it by the built-in models'
+  spaces (a run of spaces becomes one, none at the ends), removes DEL, the C1 controls and the bidirectional controls, cuts it to 2047 bytes (about 682 Chinese characters, never inside one; 7.1), and commits it by the built-in models'
   rules (at once after an auto-stop in tap mode, as an underlined composition when a key ended the
   recording). So the text can never press Enter.
 - Streaming in detail:
@@ -549,6 +602,10 @@ mono s16le (signed 16-bit little-endian), base64.
     answered exactly once (`-32800` is fine).
   - Push-to-talk (hold the key) only ends the recording at the release, `reason` `user`; nothing differs for
     the plugin.
+- A very short recording may hold no speech, and some models (Whisper) make up a sentence for it: answer `-32010` when it is too
+  short or has no voice in it.
+- A plugin stops after 10 minutes without a request, and the next voice key loads the model again: make loading fast. Keep a big
+  model outside the plugin's folder and give its absolute path in `env`.
 - Load models in `setup()` (initialize) in both modes; keep `voice.begin` light. Write `"cloud": true` if
   the plugin goes online. Do not log audio or recognised text.
 
@@ -561,12 +618,12 @@ mono s16le (signed 16-bit little-endian), base64.
   {"text":"very good","pos":[{"tag":"ADV","p":0.62}],"alternatives":[{"text":"fine"}]},"苹果手机"]}}
 ```
 
-- `context`: the text before the caret, exactly the last N code points, N being the Translation row's
-  Context number in Settings > Models (0-1024, default 32; the built-in translator uses at most 120,
-  plugins get all N). Line breaks may be `\r\n` / `\r` (the helper gives `\n`).
+- `context`: the text before the caret, at most N code points, N being the Translation row's
+  Context number in Settings > Models (default 32); see 4.7. Line breaks may be `\r\n` / `\r` (the helper gives `\n`).
 - When it is sent: only while learning mode shows translations, never from a password / private box or a
   box not reported yet (language-pack glosses still show there). A page is sent once it has stayed the
   same for 150 ms (not at every key); a `null` entry is believed for 10 minutes.
+- `source` is `"zh"` for Simplified and Traditional words alike.
 - `items`: 1-100 (the candidates of a page that have no gloss); answer in order with **the same length**
   (another length fails the whole page; it is not "no translation").
 - Each entry is a string, an object `{text, pos?, alternatives?}` (at most 2 alternatives) or `null`.
@@ -592,3 +649,135 @@ mono s16le (signed 16-bit little-endian), base64.
   "Reload"; timeout restarts are counted apart from crashes.
 - 3 timeouts in a row of one capability also restart the process (a worker that hangs).
 - 3 failed translate pages in a row (an error or a timeout) pause translate for 60 s.
+
+## 8. The advanced model (needs Zhiyi 1.9.4)
+
+Each of the five functions under Settings > Playground (实验室) > Advanced model (高级模型) can use your plugin instead, chosen one by one:
+
+| Function | Capability | What the plugin does |
+|---|---|---|
+| Mixed typing (混输) | `convert` | writes a whole line of pinyin and English as text |
+| Correct text (改错) | `correct` | sets a piece of text right |
+| Automatic notes (自动记忆) | `remember` | finds what is worth noting in what was typed |
+| Advanced word choice (高级选词) | `rank` (4.3) | scores the candidates |
+| Advanced next words (高级联想) | `next` (4.2) | writes the words that follow |
+
+- A function with a plugin does not ask the built-in advanced model, and does not fall back on it either.
+- The length of `context` is picked on this page, apart from the Models page: by default 512 for mixed typing and advanced next words, 256 for
+  advanced word choice. Correction always has 128, automatic notes none. How it is cut: 4.7.
+- Nothing is sent in password and private boxes.
+- Answers may be cached for the same request.
+
+### 8.1 Deadlines and cancel
+
+`convert`, `correct` and `remember` time out 30 s after they are written to the plugin (`playground.uni.own_model.timeout_ms` in the
+configuration file). Then, or when the user typed on and the question is of no use any more, the host sends `cancel {"id"}`. A cancelled
+request must still be answered once within 10 s (`-32800` is fine); the rules are those of 7.4. The SDK answers a `cancel` for you at
+once and sets `request.cancelled`: a model that writes long texts looks at it now and then and stops early.
+
+Each function has one request with the plugin at a time; of those waiting only the newest is kept.
+
+### 8.2 convert (mixed typing)
+
+```json
+{"jsonrpc":"2.0","id":5,"method":"convert","params":{"scheme":"pinyin","script":"hans",
+  "input":"wo jin tian  yao qu  Starbucks  kai hui","context":"下午好，","after":""}}
+{"jsonrpc":"2.0","id":5,"result":{"text":"我今天要去 Starbucks 开会"}}
+```
+
+| Parameter | Meaning |
+|---|---|
+| `scheme` | `"pinyin"`, `"jyutping"` (write Cantonese), or `"english"`: nothing Chinese in the line. Copy it as a line of English or code; do not add, drop or change words, and write no Chinese characters: only capitals and spaces have an effect |
+| `script` | what to write in: `"hans"` Simplified, `"hant"` Traditional |
+| `input` | the line as typed, 1 to 1024 characters; see below |
+| `context` / `after` | the text before the caret (by default at most 512 characters) and at most 128 characters behind it. For reference only: do not write them again |
+| `words` | may be missing. Words of the user's own whose reading fits, at most 10 |
+| `notes` | may be missing. With "Memory" (记忆) on, the notes that may matter, at most 10 |
+
+How `input` is written:
+
+- One space between two syllables; **two spaces are a space the user typed**.
+- Shuangpin and Zhuyin are turned into pinyin already. `v` is `ü`, as in `lv xing`.
+- A tone that was typed is a digit, 1 to 5, behind its syllable: `ni3 hao3`. Without one there is no digit.
+- An initial alone (`w m`) is a syllable not finished.
+- English, numbers, symbols, addresses and code stand as typed: `ba  sum  ( x+y )  gai yi xia`.
+- A single space beside a symbol only separates as well: leave it out. Two are a space the user typed: `if  ( a = = b )` is written `if (a==b)`.
+
+The answer:
+
+- `{"text":"..."}`, one line of 1 to 1024 characters, no line breaks or control characters. No quotes around it, no explanation.
+- Zhiyi compares it with the keys to cut it into words the user can change. **With characters too many or too few, or a number lost, the
+  answer is not used** and the sentence Zhiyi composed itself stays.
+- With `null`, an error or a timeout Zhiyi's own sentence stays as well.
+
+### 8.3 correct
+
+```json
+{"jsonrpc":"2.0","id":6,"method":"correct","params":{"script":"hans","text":"我门明天在开会讨论一下。",
+  "context":"大家好。","after":"谢谢。"}}
+{"jsonrpc":"2.0","id":6,"result":{"text":"我们明天再开会讨论一下。"}}
+```
+
+| Parameter | Meaning |
+|---|---|
+| `script` | as in `convert` |
+| `text` | the piece to set right, 1 to 1024 characters, line breaks possible |
+| `context` / `after` | at most 128 characters before it and 64 behind it. For reference only: do not write them again |
+| `words` / `notes` | as in `convert`; at most 5 `words` |
+
+The answer `{"text":"..."}` is the **whole piece** set right: at most 2048 characters, line breaks allowed, not empty, no other control
+characters. When nothing needs changing, answer `null` or the piece as it was.
+
+**How much to change is up to your model**: polishing, rewriting or translating are fine. The user sees the changes in a small window
+first, and the text is replaced only after they press a key.
+
+### 8.4 remember (automatic notes)
+
+```json
+{"jsonrpc":"2.0","id":8,"method":"remember","params":{"text":"我下个月搬到杭州，以后不打羽毛球了，改打网球",
+  "notes":[{"id":1,"text":"住在北京"},{"id":2,"text":"喜欢打羽毛球"},{"id":3,"text":"我叫小明","locked":true}]}}
+{"jsonrpc":"2.0","id":8,"result":{"edits":[
+  {"op":"change","id":2,"text":"喜欢打网球"},{"op":"add","text":"下个月搬到杭州"}]}}
+```
+
+When: with "Automatic notes" on, in the background, some time after the user stops typing. The plugin is started for it if it is not
+running.
+
+| Parameter | Meaning |
+|---|---|
+| `text` | what the user typed lately, 1 to 1024 characters, perhaps from several programs, with line breaks between |
+| `notes` | notes that may matter, at most 8, possibly none. An `id` counts in this request only. `"locked": true`: may not be changed or deleted |
+
+The answer is `{"edits":[...]}`, 16 at most are read; `null` or an empty list when nothing is worth noting:
+
+- `{"op":"add","text":"..."}` a new note;
+- `{"op":"change","id":2,"text":"..."}` a whole new text for a note;
+- `{"op":"delete","id":2}` deletes a note.
+
+A note has 4 to 256 characters and no line breaks. Zhiyi checks each edit and drops a bad one alone: something the user did not type,
+passwords, health, passing matters, changes the user did not allow, and so on. So keep to the words that were typed, one fact to a note.
+
+- **Copy what was typed: no other wording, no other word forms.** For `I work as a nurse`, `Works as a nurse` is dropped.
+- **Use `change` only when what was typed mentions the old note**: at least three tenths of its words (without those every sentence has, such as
+  "I", "my", 我, 喜欢) stand in it, else the change is dropped. When it is not mentioned, use `add`: with the note 住在北京 and a text that only
+  says 搬到杭州, that is an `add`.
+- **Write a name as 我叫某某**: 叫阿宝 has fewer than 4 characters and is dropped.
+
+### 8.5 rank and next for the advanced model
+
+Methods and answers are those of 4.3 and 4.2, with three differences:
+
+- The request also has `after`: the text behind the caret, by default at most 16 characters (up to 128 in the configuration), `""` when there is none. On the Models page there is
+  no such member, nor while the user's confirmation of the plugin is of a version that did not mention it.
+- The scores count half, those of the model on the Models page the other half (4.3). The same holds for next words: give a `p` with
+  every word; if one is missing, all of them count by their place only.
+- Next words wait 200 ms before they are shown first. A later answer is filled in while that page is still there and the user did
+  nothing: a slower model is of use, too.
+
+Advanced next words are asked for Chinese only; advanced word choice not for Jyutping and imported tables. One plugin chosen for word
+choice (or next words) both on the Models page and for the advanced model is asked once, as for the Models page, without `after`.
+
+### 8.6 Answers that were not used
+
+The plugin's entry in `plugin_status.json` has `unused`: which function, how many times, and the last reason, never the text, e.g.
+`"unused":{"convert":{"count":2,"reason":"did not match the keys"}}`.

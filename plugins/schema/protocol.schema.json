@@ -52,7 +52,10 @@
                   "rank",
                   "compose",
                   "translate",
-                  "voice"
+                  "voice",
+                  "convert",
+                  "correct",
+                  "remember"
                 ]
               }
             },
@@ -128,13 +131,17 @@
               "type": "integer",
               "minimum": 1,
               "maximum": 10
+            },
+            "after": {
+              "type": "string",
+              "description": "The text behind the caret, up to 128 characters, \"\" when there is none. Only when asked for the advanced model (Zhiyi 1.9.4 or newer)."
             }
           }
         }
       }
     },
     "nextResult": {
-      "description": "null = no opinion: no next words this time (a chosen plugin has no built-in fallback).",
+      "description": "null = no opinion: no next words this time (a chosen plugin has no built-in fallback). A passing failure must be an error.",
       "oneOf": [
         {
           "type": "null"
@@ -271,13 +278,17 @@
                   }
                 }
               }
+            },
+            "after": {
+              "type": "string",
+              "description": "The text behind the caret, up to 128 characters, \"\" when there is none. Only when asked for the advanced model (Zhiyi 1.9.4 or newer)."
             }
           }
         }
       }
     },
     "rankResult": {
-      "description": "scores has one entry per candidate, in order. null = no opinion (the default order stays). A \"sentences\" member is ignored for word choice. For English word completion (scheme \"english\") every scored candidate goes in front, stably sorted by score, and the unscored ones follow in their order.",
+      "description": "scores has one entry per candidate, in order. null = no opinion (the default order stays). A \"sentences\" member is ignored for word choice. For English word completion (scheme \"english\") every scored candidate goes in front, stably sorted by score, and the unscored ones follow in their order. null is kept for this input: a passing failure must be an error. Score at least two candidates: for the advanced model the scores are averaged with another model's over the candidates both scored.",
       "oneOf": [
         {
           "type": "null"
@@ -465,7 +476,8 @@
           ],
           "properties": {
             "code": {
-              "type": "integer"
+              "type": "integer",
+              "description": "Any integer. With a fixed meaning: -32601 method not found (not asked again), -32800 cancelled, -32010 no speech, -32011 language not supported, -32012 other voice mode, and for a model behind a service -32020 key missing or wrong, -32021 service cannot be reached, -32022 no such model, -32023 out of credit or too many requests (Settings says these four in words)."
             },
             "message": {
               "type": "string"
@@ -624,7 +636,7 @@
       }
     },
     "cancel": {
-      "description": "The host no longer needs request id (translate, voice.recognize). The request must still be answered once (error -32800 at once is fine); an unknown id is ignored.",
+      "description": "The host no longer needs request id (translate, voice.recognize, convert, correct, remember). The request must still be answered once (error -32800 at once is fine); an unknown id is ignored.",
       "type": "object",
       "required": [
         "jsonrpc",
@@ -993,6 +1005,343 @@
           "id"
         ]
       }
+    },
+    "convertRequest": {
+      "description": "The advanced model's mixed typing (Zhiyi 1.9.4 or newer): write the typed line as text.",
+      "type": "object",
+      "required": [
+        "jsonrpc",
+        "id",
+        "method",
+        "params"
+      ],
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "type": "integer"
+        },
+        "method": {
+          "const": "convert"
+        },
+        "params": {
+          "type": "object",
+          "required": [
+            "scheme",
+            "script",
+            "input",
+            "context",
+            "after"
+          ],
+          "properties": {
+            "scheme": {
+              "enum": [
+                "pinyin",
+                "jyutping",
+                "english"
+              ],
+              "description": "english: nothing Chinese in the line."
+            },
+            "script": {
+              "enum": [
+                "hans",
+                "hant"
+              ],
+              "description": "The script to write in: Simplified or Traditional."
+            },
+            "input": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024,
+              "description": "One space between syllables, two where the user typed a space. A typed tone is a digit behind its syllable; v is ü. English, numbers and symbols as typed."
+            },
+            "context": {
+              "type": "string",
+              "description": "The text before the caret, as many characters as the user picked: 512 by default, at most 1024."
+            },
+            "after": {
+              "type": "string",
+              "description": "Up to 128 characters behind the caret."
+            },
+            "words": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 10,
+              "items": {
+                "type": "string"
+              },
+              "description": "Words of the user's own with readings of this line. Missing when there are none."
+            },
+            "notes": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 10,
+              "items": {
+                "type": "string"
+              },
+              "description": "The user's notes, when they are on. Missing when there are none."
+            }
+          }
+        }
+      }
+    },
+    "correctRequest": {
+      "description": "The advanced model's correction (Zhiyi 1.9.4 or newer): set a piece of text right.",
+      "type": "object",
+      "required": [
+        "jsonrpc",
+        "id",
+        "method",
+        "params"
+      ],
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "type": "integer"
+        },
+        "method": {
+          "const": "correct"
+        },
+        "params": {
+          "type": "object",
+          "required": [
+            "script",
+            "text",
+            "context",
+            "after"
+          ],
+          "properties": {
+            "script": {
+              "enum": [
+                "hans",
+                "hant"
+              ],
+              "description": "The script to write in: Simplified or Traditional."
+            },
+            "text": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "context": {
+              "type": "string",
+              "description": "Up to 128 characters before the piece."
+            },
+            "after": {
+              "type": "string",
+              "description": "Up to 64 characters behind the piece."
+            },
+            "words": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 5,
+              "items": {
+                "type": "string"
+              },
+              "description": "Words of the user's own near this text. Missing when there are none."
+            },
+            "notes": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 10,
+              "items": {
+                "type": "string"
+              },
+              "description": "The user's notes, when they are on. Missing when there are none."
+            }
+          }
+        }
+      }
+    },
+    "rememberRequest": {
+      "description": "The advanced model's automatic notes (Zhiyi 1.9.4 or newer): what of the typed text is worth noting.",
+      "type": "object",
+      "required": [
+        "jsonrpc",
+        "id",
+        "method",
+        "params"
+      ],
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "type": "integer"
+        },
+        "method": {
+          "const": "remember"
+        },
+        "params": {
+          "type": "object",
+          "required": [
+            "text",
+            "notes"
+          ],
+          "properties": {
+            "text": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "notes": {
+              "type": "array",
+              "maxItems": 8,
+              "items": {
+                "type": "object",
+                "required": [
+                  "id",
+                  "text"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Counts in this request only."
+                  },
+                  "text": {
+                    "type": "string"
+                  },
+                  "locked": {
+                    "const": true,
+                    "description": "May not be changed or deleted. Missing otherwise."
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "convertResult": {
+      "description": "One line of text, no line breaks or control characters, without the context. null: Zhiyi's own sentence stays.",
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "required": [
+            "text"
+          ],
+          "properties": {
+            "text": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "minLength": 1,
+              "maxLength": 1024
+            }
+          }
+        }
+      ]
+    },
+    "correctResult": {
+      "description": "The whole piece; line breaks are fine, other control characters are not. null: nothing to change.",
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "required": [
+            "text"
+          ],
+          "properties": {
+            "text": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "minLength": 1,
+              "maxLength": 2048
+            }
+          }
+        }
+      ]
+    },
+    "rememberResult": {
+      "description": "Zhiyi checks each edit and leaves out a bad one. null or no edits: nothing to note.",
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "required": [
+            "edits"
+          ],
+          "properties": {
+            "edits": {
+              "type": "array",
+              "maxItems": 16,
+              "items": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "required": [
+                      "op",
+                      "text"
+                    ],
+                    "properties": {
+                      "op": {
+                        "const": "add"
+                      },
+                      "text": {
+                        "type": "string",
+                        "minLength": 4,
+                        "maxLength": 256
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "op",
+                      "id",
+                      "text"
+                    ],
+                    "properties": {
+                      "op": {
+                        "const": "change"
+                      },
+                      "id": {
+                        "type": "integer",
+                        "minimum": 1
+                      },
+                      "text": {
+                        "type": "string",
+                        "minLength": 4,
+                        "maxLength": 256
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "op",
+                      "id"
+                    ],
+                    "properties": {
+                      "op": {
+                        "const": "delete"
+                      },
+                      "id": {
+                        "type": "integer",
+                        "minimum": 1
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ]
     }
   }
 }

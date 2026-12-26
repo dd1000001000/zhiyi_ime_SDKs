@@ -12,6 +12,7 @@ On macOS (that version of Zhiyi is not released) type python3; "command_macos" r
 Zhiyi's consent covers every file in the plugin's folder: "check" fails when the plugin changed
 anything there while it ran (it would need consent again). The plugin gets a temporary data folder
 ("data_dir" in initialize, as the host gives %LOCALAPPDATA%/zhiyi/plugin-data/<id>), removed at the end.
+A plugin that needs a file there (a key, say) gets your own folder with --data-dir, which is kept.
 
 Exit status: 0 fine (warnings allowed), 1 warnings with --strict, 2 errors.
 """
@@ -31,6 +32,7 @@ import sys
 import tempfile
 import threading
 import time
+import wave
 
 PROTOCOL = 0
 MAX_MANIFEST = 64 * 1024
@@ -46,10 +48,12 @@ STOP_GRACE = 2.0
 MOST_SHOWN_COMMAND = 2000    # command and environment the consent dialog can show whole
 METHOD_NOT_FOUND = -32601
 NAME_SURROGATE_TAG = 0x20000000   # IsReparseTagNameSurrogate: a junction, symbolic link or mount point
-# 联想, 选词, 组句, 翻译 (glosses in learning mode), 语音 (speech recognition, mode "final" or "stream")
-CAPABILITIES = ("next", "rank", "compose", "translate", "voice")
-CAPABILITIES_ERROR = ('"capabilities" must list "next", "rank", "compose", "translate" and/or "voice" '
-                      '(a newer Zhiyi may be needed)')
+# 联想, 选词, 组句, 翻译 (glosses in learning mode), 语音 (speech recognition, mode "final" or "stream");
+# the advanced model's 混输, 改错 and 自动记忆
+ADVANCED = ("convert", "correct", "remember")  # Zhiyi 1.9.4 or newer
+CAPABILITIES = ("next", "rank", "compose", "translate", "voice") + ADVANCED
+CAPABILITIES_ERROR = ('"capabilities" must list "next", "rank", "compose", "translate", "voice", "convert", "correct" '
+                      'and/or "remember" (a newer Zhiyi may be needed)')
 VOICE_MODES = ("final", "stream")
 TRANSLATE_SOURCES = ("zh", "en")
 TRANSLATE_TARGETS = ("en", "ja", "ko", "fr", "de", "es", "ru", "zh")
@@ -68,6 +72,13 @@ MAX_VOICE_TEXT = 2047        # bytes of a recognised text or partial the host ke
 VOICE_BUDGET_MAX = 180.0     # seconds: the longest final answer the host waits for
 SAMPLE_RATE = 16000
 STREAM_PACKET = 3 * 512      # samples of one voice.audio packet
+OWN_MODEL_TIMEOUT = 30.0     # playground.uni.own_model.timeout_ms: convert, correct and remember
+MAX_CONVERT_CHARS = 1024     # of an answer
+MAX_CORRECT_CHARS = 2048
+MAX_EDITS = 16               # read of a remember answer
+NOTE_CHARS = (4, 256)
+SERVICE_ERRORS = {-32020: "the key is missing or wrong", -32021: "the service cannot be reached",
+                  -32022: "the service has no such model", -32023: "out of credit, or too many requests"}
 NO_SPEECH = -32010
 MODE_MISMATCH = -32012
 CANCELLED = -32800
@@ -193,10 +204,10 @@ def load_manifest(folder):
     manifest["command"] = command
 
     capabilities = data.get("capabilities")
-    known = CAPABILITIES
-    if (not isinstance(capabilities, list) or not capabilities
-            or any(not isinstance(item, str) or item not in known for item in capabilities)):
+    if (not isinstance(capabilities, list) or any(not isinstance(item, str) for item in capabilities)
+            or not any(item in CAPABILITIES for item in capabilities)):
         raise ManifestError(CAPABILITIES_ERROR)
+    manifest["unknown"] = [name for name in capabilities if name not in CAPABILITIES]
     # What this tool starts the plugin with and asks (the host grants what the user chose of these).
     manifest["capabilities"] = [name for name in CAPABILITIES if name in capabilities]
     manifest["declared"] = list(manifest["capabilities"])
@@ -209,6 +220,11 @@ def load_manifest(folder):
     if combine not in ("replace", "add"):
         raise ManifestError('"combine" must be "replace" or "add"')
     manifest["combine"] = combine  # "add" is read but treated as "replace" since v2
+
+    cloud = data.get("cloud", False)
+    if type(cloud) is not bool:
+        raise ManifestError('"cloud" must be true or false')
+    manifest["cloud"] = cloud
 
     generate = data.get("generate", False)
     if type(generate) is not bool:
@@ -406,6 +422,14 @@ def check_manifest(folder, program_override, report):
         manifest["name"], manifest["version"], " + ".join(manifest["declared"]),
         ", generate" if manifest["generate"] else ""))
     data = manifest["data"]
+    if manifest["unknown"]:
+        report.warn("capabilities: %s: names this version does not know are left out; Zhiyi 1.9.3 and older "
+                    "refuse the whole plugin" % ", ".join(manifest["unknown"]))
+    if any(name in manifest["capabilities"] for name in ADVANCED):
+        report.note("convert, correct and remember need Zhiyi 1.9.4 or newer; older versions refuse the "
+                    "whole plugin")
+    if manifest["cloud"]:
+        report.note("cloud: the consent dialog says that what is typed goes to the network")
     if "voice" in manifest:
         voice = manifest["voice"]
         report.note('voice: mode "%s" (%s); answer within min(180 s, %d ms + %.2f x the audio\'s '
@@ -433,7 +457,7 @@ def check_manifest(folder, program_override, report):
     if manifest["generate"] and "compose" not in manifest["capabilities"]:
         report.warn('"generate" only matters for "compose", which is not in "capabilities"')
     known = {"protocol", "name", "version", "description", "command", "capabilities", "combine",
-             "generate", "env", "$schema", "voice", "translate", "command_macos"}
+             "generate", "env", "$schema", "voice", "translate", "command_macos", "cloud"}
     for key in manifest["data"]:
         if key not in known:
             report.warn('plugin.json: "%s" is not a key the host knows (ignored)' % key)
@@ -568,9 +592,10 @@ def parse_line(line, errors="strict"):
 
 
 class PluginProcess:
-    def __init__(self, manifest, program):
+    def __init__(self, manifest, program, data_dir=None):
         # Where it may write, as the host's <local data>\zhiyi\plugin-data\<id>; never its own folder.
-        self.data_dir = tempfile.mkdtemp(prefix="zhiyi-plugin-data-")
+        self.keep_data = data_dir is not None
+        self.data_dir = os.path.abspath(data_dir) if self.keep_data else tempfile.mkdtemp(prefix="zhiyi-plugin-data-")
         # Names are one name in any case on Windows only.
         env_name = str.upper if os.name == "nt" else str
         env = {env_name(name): value for name, value in os.environ.items()}
@@ -752,7 +777,8 @@ class PluginProcess:
         self.process.wait()
         for thread in self.threads:
             thread.join(1.0)
-        shutil.rmtree(self.data_dir, ignore_errors=True)
+        if not self.keep_data:
+            shutil.rmtree(self.data_dir, ignore_errors=True)
         return left
 
     def log_tail(self, lines=15):
@@ -770,6 +796,8 @@ def initialize_params(manifest, data_dir):
               "capabilities": capabilities, "data_dir": data_dir}
     if "translate" in capabilities or "voice" in capabilities:
         params["features"] = ["cancel", "voice.progress"]
+    elif any(name in capabilities for name in ADVANCED):
+        params["features"] = ["cancel"]
     if "voice" in capabilities:
         params["voice_mode"] = manifest["voice"]["mode"]
     return params
@@ -964,11 +992,13 @@ def rank_params(case, context_chars, kind="word"):
     candidates = [item if isinstance(item, dict) else {"text": item, "kind": kind}
                   for item in case["candidates"]]
     context = last_chars(case.get("context", ""), case.get("context_chars", context_chars))
-    if case.get("scheme") == "english":
-        return {"scheme": "english", "input": case.get("input", ""), "context": context,
-                "candidates": candidates}
-    return {"scheme": case.get("scheme", "pinyin"), "input": case.get("input", ""),
-            "pinyin": case.get("pinyin", ""), "candidates": candidates, "context": context}
+    params = {"scheme": case.get("scheme", "pinyin"), "input": case.get("input", ""),
+              "candidates": candidates, "context": context}
+    if params["scheme"] != "english":
+        params["pinyin"] = case.get("pinyin", "")
+    if "after" in case:  # only when asked for the advanced model
+        params["after"] = case["after"]
+    return params
 
 
 def english_order(scores):
@@ -1000,6 +1030,8 @@ def next_cases():
                                         "context": "第一行\n“引号” \\ {\"a\"} \U0001F600\U00020000\n"}, None),
         ("one word wanted", {"lang": "zh", "count": 1, "context": "我们一起去"}, None),
         ("256 characters", {"lang": "zh", "count": 10, "context": "好的，" * 85 + "好"}, None),
+        ("for the advanced model (with the text behind the caret)",
+         {"lang": "zh", "count": 10, "context": "我们明天去", "after": "，记得带伞"}, None),
         ("the longest context (1024 characters, the row set to 1024)",
          {"lang": "zh", "count": 5, "context": longest_context()}, MAX_CONTEXT_CHARS),
     ]
@@ -1037,6 +1069,9 @@ def rank_cases():
         ("English, line breaks and emoji", {"scheme": "english", "input": "wor",
                                             "context": "line one\r\nline two \U0001F600\r\n",
                                             "candidates": ["work", "world", "word", "worry"]}),
+        ("for the advanced model (with the text behind the caret)", {
+            "input": "gongshi", "pinyin": "gong'shi", "context": "这道题要用", "after": "来解",
+            "candidates": ["公司", "公式", "攻势"]}),
         ("the longest context (1024 characters, the row set to 1024)", {
             "input": "jihua", "pinyin": "ji'hua", "context": longest_context(),
             "context_chars": MAX_CONTEXT_CHARS, "candidates": ["计划", "几画", "记话"]}),
@@ -1246,6 +1281,131 @@ def check_cancelled(report, plugin, label, method, params, cancel):
     return reply
 
 
+# --- the advanced model's functions ---------------------------------------------------------
+
+def convert_cases():
+    """(name, params). "input" is what mixed_keys.cc writes: see protocol.md, 8.2."""
+    def case(input, scheme="pinyin", script="hans", context="", after="", **more):
+        return dict({"scheme": scheme, "script": script, "input": input, "context": context, "after": after}, **more)
+    return [
+        ("pinyin and English", case("wo jin tian  yao qu  Starbucks  kai hui", context="下午好，")),
+        ("numbers, symbols and code", case("ba  sum  ( x+y )  gai cheng  sum  ( x-y ) ,  3  dian qian")),
+        ("words and notes", case("wo men zuo ju shen zhi neng", after="。", words=["具身智能"], notes=["公司在望京"])),
+        ("Zhuyin (tones as digits), Traditional", case("ni3 hao3 ， wo3 zai4 tai2 bei3", script="hant")),
+        ("Jyutping", case("nei hou ,  ngo hai hoeng gong", scheme="jyutping", script="hant")),
+        ("English only", case("he  can  come  at  3", scheme="english")),
+        ("the longest context, line breaks", case("zai shuo yi bian", context=longest_context()[-512:], after="\n好的\n")),
+    ]
+
+
+def correct_cases():
+    def case(text, script="hans", context="", after="", **more):
+        return dict({"script": script, "text": text, "context": context, "after": after}, **more)
+    return [
+        ("wrong characters", case("我门明天在开会讨论一下这个方按。", context="大家好。", after="谢谢。",
+                                  words=["望京"], notes=["同事叫李雷"])),
+        ("nothing wrong", case("今天天气很好。")),
+        ("two lines, a link, a number", case("第一行有个错别子\n第二行见 https://example.com/a?b=1，共 1999 元")),
+        ("Traditional", case("我門明天見。", script="hant")),
+        ("English", case("I has a apple.")),
+    ]
+
+
+def remember_cases():
+    notes = [{"id": 1, "text": "住在北京"}, {"id": 2, "text": "喜欢打羽毛球"},
+             {"id": 3, "text": "我叫小明", "locked": True}]
+    return [
+        ("something new, something changed",
+         {"text": "我下个月搬到杭州，以后不打羽毛球了，改打网球", "notes": notes}),
+        ("nothing to note", {"text": "好的，我知道了，等会儿再说吧", "notes": notes}),
+        ("no notes yet", {"text": "我叫小红，在图书馆上班\n我每天早上跑步", "notes": []}),
+    ]
+
+
+ADVANCED_CASES = {"convert": convert_cases, "correct": correct_cases, "remember": remember_cases}
+
+
+def read_text(method, result, asked):
+    """(text, problem) of a convert or correct answer as plugin_host.cc reads it; text None for null."""
+    text = result.get("text", "") if isinstance(result, dict) else result
+    if text is None:
+        return None, None
+    if not isinstance(result, dict) or not isinstance(text, str):
+        return None, 'the result is not {"text": ...}'
+    text = text.strip(" \t\r\n")
+    if all(invisible_char(c) for c in text):
+        return None, "the text is empty"
+    if method == "correct":
+        text = text.replace("\r\n", "\n")
+        bad = [c for c in text if refused_char(c) and c != "\n" and c not in asked]
+        most = MAX_CORRECT_CHARS
+    else:
+        bad = [c for c in text if refused_char(c)]
+        most = MAX_CONVERT_CHARS
+    if len(text) > most:
+        return None, "the text is over %d characters" % most
+    if bad:
+        return None, "the text has a line break, a control or a bidirectional character (%r)" % bad[0]
+    return text, None
+
+
+def read_edits(result, notes):
+    """(edits kept as text, dropped [(edit, why)], problem) of a remember answer."""
+    if result is None:
+        return [], [], None
+    edits = result.get("edits") if isinstance(result, dict) else None
+    if not isinstance(edits, list):
+        return [], [], 'the result is not {"edits": [...]}'
+    locked = {note["id"]: note.get("locked", False) for note in notes}
+    kept, dropped = [], [(edit, "only %d are read" % MAX_EDITS) for edit in edits[MAX_EDITS:]]
+    for edit in edits[:MAX_EDITS]:
+        op = edit.get("op") if isinstance(edit, dict) else None
+        text = edit.get("text") if op in ("add", "change") else ""
+        if op not in ("add", "change", "delete"):
+            dropped.append((edit, 'its "op" is not add, change or delete'))
+        elif op != "add" and (type(edit.get("id")) is not int or edit["id"] not in locked):
+            dropped.append((edit, "no note has its id"))
+        elif op != "add" and locked[edit["id"]]:
+            dropped.append((edit, "the note is locked"))
+        elif op != "delete" and (not isinstance(text, str) or any(refused_char(c) for c in text.strip(" \t\r\n"))
+                                 or not NOTE_CHARS[0] <= len(text.strip(" \t\r\n")) <= NOTE_CHARS[1]):
+            dropped.append((edit, "its text is not a line of %d to %d characters" % NOTE_CHARS))
+        else:
+            kept.append(" ".join(str(part) for part in (op, edit.get("id") if op != "add" else None, text)
+                                 if part not in (None, "")))
+    return kept, dropped, None
+
+
+def show_advanced(report, method, name, params, reply, ms):
+    label = "%s, %s" % (method, name)
+    if reply.get("error") is not None:
+        return show_error(report, label, reply["error"])
+    if ms > OWN_MODEL_TIMEOUT * 1000:
+        report.error("%s: answered after %.0f ms: the host waits %.0f ms" % (label, ms, OWN_MODEL_TIMEOUT * 1000))
+    if method == "remember":
+        kept, dropped, problem = read_edits(reply.get("result"), params["notes"])
+        if problem:
+            return report.error("%s: %s" % (label, problem))
+        report.ok("%s: %s  %.0f ms" % (label, " | ".join(kept) or "(nothing to note)", ms))
+        for edit, why in dropped:
+            report.warn("%s: %r is left out: %s" % (label, edit, why))
+        return None
+    asked = params["input" if method == "convert" else "text"]
+    text, problem = read_text(method, reply.get("result"), asked)
+    if problem:
+        return report.error("%s: %s: the host cannot use it" % (label, problem))
+    if text is None:
+        text = "(null: %s)" % ("Zhiyi's own sentence stays" if method == "convert" else "nothing to change")
+    elif method == "convert":
+        syllables = params["input"] if "Zhuyin" not in name else ""  # its digits are tones
+        if any(number not in text for number in re.findall(r"\d+", syllables)):
+            report.warn("%s: a number that was typed is missing: Zhiyi compares the text with the keys and "
+                        "keeps its own sentence then" % label)
+        if params["context"] and text.startswith(params["context"][-4:]):
+            report.warn("%s: the text repeats the context" % label)
+    return report.ok("%s: %r  %.0f ms" % (label, text, ms))
+
+
 def pcm_text(samples, seconds):
     """`seconds` of 16 kHz s16le audio, base64 (a quiet 440 Hz tone when `samples` is "tone")."""
     count = int(SAMPLE_RATE * seconds)
@@ -1300,9 +1460,43 @@ def show_voice(report, label, reply, ms, due):
     if not isinstance(text, str):
         return report.ok("%s: nothing to say (null)  %.0f ms" % (label, ms))
     folded = fold_text(text)
-    report.ok("%s: %r  %.0f ms" % (label, cut_bytes(folded, 80), ms))
+    report.ok("%s: %r  %.0f ms" % (label, cut_bytes(folded, 400), ms))
     if len(folded.encode("utf-8", "replace")) > MAX_VOICE_TEXT:
         report.warn("%s: the text is over %d bytes: the host cuts it" % (label, MAX_VOICE_TEXT))
+
+
+def read_wav(path):
+    """The samples of a 16 kHz mono 16-bit .wav file, as bytes."""
+    with wave.open(path, "rb") as file:
+        if (file.getframerate(), file.getnchannels(), file.getsampwidth()) != (SAMPLE_RATE, 1, 2):
+            raise argparse.ArgumentTypeError("the recording must be 16 kHz, mono, 16-bit")
+        return file.readframes(file.getnframes())
+
+
+def check_wav(report, plugin, options, timeout, pcm):
+    """The user's own recording; "stream" gets it as fast as it was spoken."""
+    seconds = len(pcm) / 2 / SAMPLE_RATE
+    if options["mode"] == "final":
+        params = recognize_params(options, "silence", 0, "user")
+        params.update(samples=len(pcm) // 2, pcm=base64.b64encode(pcm).decode("ascii"))
+        reply, ms = plugin.call("voice.recognize", params, timeout)
+        return show_voice(report, "voice.recognize, your recording", reply, ms, voice_due(options, seconds))
+    first = len(plugin.notifications)
+    request = stream_begin(plugin, options, "wav")
+    if not wait_begin(report, plugin, options, request, "voice.begin, your recording", timeout):
+        return None
+    started = time.perf_counter()
+    for offset in range(0, len(pcm) // 2, STREAM_PACKET):
+        time.sleep(max(0.0, started + offset / SAMPLE_RATE - time.perf_counter()))
+        packet = base64.b64encode(pcm[offset * 2:(offset + STREAM_PACKET) * 2]).decode("ascii")
+        plugin.send("voice.audio", {"session": "wav", "seq": offset // STREAM_PACKET, "offset": offset,
+                                    "speaking": True, "pcm": packet}, notify=True)
+    reply, ms = plugin.call("voice.end", {"session": "wav", "total_samples": len(pcm) // 2, "reason": "user"}, timeout)
+    show_voice(report, "voice.end, your recording", reply, ms, voice_due(options, seconds))
+    if not show_partials(report, plugin.notifications[first:], "wav"):
+        report.warn("voice.partial: none came while your recording was sent: the user sees no text while speaking "
+                    '(call session.partial() in feed(), or use "mode": "final")')
+    return None
 
 
 def check_final(report, plugin, options, timeout):
@@ -1386,7 +1580,7 @@ def check_stream(report, plugin, options, timeout):
     sent += stream_audio(plugin, "s3", count - half, start=half)
     if wait_begin(report, plugin, options, request, "voice.begin, s3", timeout):
         reply, ms = plugin.call("voice.end", {"session": "s3", "total_samples": sent, "reason": "pause"}, timeout)
-        if reply.get("error") is not None:
+        if reply.get("error") is not None and reply["error"].get("code") != NO_SPEECH:
             report.error("voice.end, s3: error after a cancelled session (or with a stale packet of it among "
                          "the audio): drop voice.audio of any session but the current one")
         else:
@@ -1410,11 +1604,14 @@ def show_partials(report, notifications, session):
     if partials:
         report.ok("voice.partial, %s: %d received (the host draws the newest at most every 100 ms)"
                   % (session, len(partials)))
+    return len(partials)
 
 
 def show_error(report, name, error):
     code = error.get("code") if isinstance(error, dict) else None
-    if code == METHOD_NOT_FOUND:
+    if code in SERVICE_ERRORS:
+        report.error("%s: error %d: %s" % (name, code, SERVICE_ERRORS[code]))
+    elif code == METHOD_NOT_FOUND:
         report.error('%s: "method not found": the host stops asking until "Reload"' % name)
     else:
         report.error("%s: the plugin answered with error %s (see its log below)" % (name, code))
@@ -1465,6 +1662,9 @@ def show_rank(report, name, params, reply, ms):
     if missing:
         report.note("rank, %s: %d of %d candidates have no score and cannot go first"
                     % (name, missing, size))
+    if size - missing == 1:
+        report.note("rank, %s: a single score does nothing in 高级选词, which averages two models over the "
+                    "words both scored: score at least two" % name)
 
 
 def show_english(report, name, params, scores, ms):
@@ -1609,7 +1809,7 @@ def check(args):
         return report.status(args.strict)
     capabilities = manifest["capabilities"]
     try:
-        plugin = PluginProcess(manifest, program)
+        plugin = PluginProcess(manifest, program, args.data_dir)
     except OSError as error:
         report.error("cannot start the program: %s" % error)
         return report.status(args.strict)
@@ -1643,12 +1843,24 @@ def check(args):
             check_cancelled(report, plugin, "translate, cancelled at once (a newer page replaced it)",
                             "translate", dict(translate_cases(options)[0][1], context=""),
                             ("cancel", lambda request: {"id": request}))
+        for method in ADVANCED:
+            if method not in capabilities:
+                continue
+            for name, params in ADVANCED_CASES[method]():
+                reply, ms = plugin.call(method, params, args.timeout)
+                show_advanced(report, method, name, params, reply, ms)
+            check_cancelled(report, plugin, method + ", cancelled at once (the user typed on)", method,
+                            ADVANCED_CASES[method]()[0][1], ("cancel", lambda request: {"id": request}))
         if "voice" in capabilities:
             if manifest["voice"]["mode"] == "final":
                 check_final(report, plugin, manifest["voice"], args.timeout)
             else:
                 check_stream(report, plugin, manifest["voice"], args.timeout)
-        together = [name for name in ("next", "rank", "compose", "translate") if name in capabilities]
+            if args.wav:
+                check_wav(report, plugin, manifest["voice"], args.timeout, args.wav)
+            else:
+                report.note("voice was tested with silence and a tone; --wav FILE sends a recording of yours")
+        together = [name for name in ("next", "rank", "compose", "translate") + ADVANCED if name in capabilities]
         if len(together) >= 2:
             # The host may send one of each before any is answered.
             ids = []
@@ -1661,6 +1873,9 @@ def check(args):
                                        compose_params(compose_cases()[0][1], args.context_compose)))
             if "translate" in together:
                 ids.append(plugin.send("translate", translate_cases(manifest["translate"])[0][1]))
+            for method in ADVANCED:
+                if method in together:
+                    ids.append(plugin.send(method, ADVANCED_CASES[method]()[0][1]))
             plugin.wait(ids, args.timeout)
             report.ok("%s sent together: all answered" % " and ".join(together))
     except RuntimeError as error:
@@ -1730,10 +1945,13 @@ def bench(args):
         report.error(str(error))
         return report.status(False)
     cases = [case for case in cases if case["method"] in manifest["capabilities"]]
+    if not cases:
+        report.error("nothing to time: bench knows next, rank and compose only; \"check\" shows the times of the others")
+        return report.status(False)
     if not manifest["generate"]:  # only a plugin that writes sentences can find a missing one
         cases = [case for case in cases if "expect_sentence" not in case]
     try:
-        plugin = PluginProcess(manifest, program)
+        plugin = PluginProcess(manifest, program, args.data_dir)
     except OSError as error:
         report.error("cannot start the program: %s" % error)
         return report.status(False)
@@ -1832,7 +2050,7 @@ def main(argv=None):
         description="Check or time a Zhiyi IME model plugin. This runs the plugin's program.")
     commands = parser.add_subparsers(dest="command")
     for name, text in (("check", "validate, start, send test requests, stop"),
-                       ("bench", "latency and top-1 on a small test file")):
+                       ("bench", "latency and top-1 of next, rank and compose on a small test file")):
         sub = commands.add_parser(name, help=text, description=text)
         sub.add_argument("plugin", help="the plugin's folder (its name is the id)")
         sub.add_argument("--program", help="run this program instead of the one command[0] names")
@@ -1847,10 +2065,15 @@ def main(argv=None):
                          help="seconds to wait for an answer (default 60, as the host)")
         sub.add_argument("--start-timeout", type=float, default=START_TIMEOUT,
                          help="seconds to wait for initialize (default 120, as the host)")
+        sub.add_argument("--data-dir", metavar="FOLDER",
+                         help="the plugin's data folder, for one that needs a file there (a key); kept. Default: "
+                              "an empty one, removed at the end")
         sub.add_argument("--verbose", action="store_true", help="also show standard error")
         if name == "check":
             sub.add_argument("--manifest-only", action="store_true",
                              help="validate plugin.json and find the program; run nothing")
+            sub.add_argument("--wav", type=read_wav, metavar="FILE",
+                             help="also send this recording (16 kHz, mono, 16-bit) to a voice plugin")
             sub.add_argument("--strict", action="store_true", help="warnings give exit status 1")
         else:
             sub.add_argument("--cases", default=os.path.join(

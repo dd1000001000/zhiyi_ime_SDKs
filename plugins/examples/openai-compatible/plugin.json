@@ -1,0 +1,15 @@
+{
+  "protocol": 0,
+  "name": "OpenAI 兼容接口",
+  "version": "0.1.0",
+  "description": "把打的字发给 DeepSeek 或别的聊天接口，做混输、改错、自动记忆、选词和联想。需要自己的 API 密钥。",
+  "command": ["python", "main.py"],
+  "command_macos": ["python3", "main.py"],
+  "capabilities": ["convert", "correct", "remember", "rank", "next"],
+  "cloud": true,
+  "env": {
+    "CHAT_URL": "https://api.deepseek.com",
+    "CHAT_MODEL": "deepseek-flash",
+    "CHAT_OPTIONS": "{\"thinking\": {\"type\": \"disabled\"}}"
+  }
+}

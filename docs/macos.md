@@ -16,7 +16,7 @@
 
 - 检查工具不经过 shell 运行插件：`command` 第一项是绝对路径、插件文件夹里的相对路径，或终端 `PATH` 里的名字；不能直接
   运行以 `#!` 开头的脚本，要写解释器。访达的 `.DS_Store`、`._*` 不算改动。
-- `llama-cpp-rank` 示例：在插件文件夹外面建虚拟环境，在里面装 `llama-cpp-python`（Homebrew 的 Python 不让直接
+- `llama-cpp-rank`、`faster-whisper` 示例：在插件文件夹外面建虚拟环境，在里面装 `llama-cpp-python` 或 `faster-whisper`（Homebrew 的 Python 不让直接
   `pip install`），`command_macos` 写它的 `bin/python` 的绝对路径。
 - 皮肤：没有 macOS 的 `zhiyi-skin`。可以复制模板改 `skin.json` 和图片；JSON Schema 检查不读图片，也查不全各项限制；
   `validate`、`preview`、`apply` 需要 Windows。
@@ -53,7 +53,8 @@ is that of Windows.
 - The check tool runs the plugin without a shell: the first part of `command` is an absolute path, a path inside the
   plugin's folder or a name on the terminal's `PATH`; a script starting with `#!` is not run directly, so name the
   interpreter. Finder's `.DS_Store` and `._*` do not count as changes.
-- The `llama-cpp-rank` example: make a virtual environment outside the plugin folder, install `llama-cpp-python` into it
+- The `llama-cpp-rank` and `faster-whisper` examples: make a virtual environment outside the plugin folder, install
+  `llama-cpp-python` or `faster-whisper` into it
   (Homebrew's Python refuses a direct `pip install`) and give the absolute path of its `bin/python` in `command_macos`.
 - Skins: there is no macOS `zhiyi-skin`. You can copy a template and edit `skin.json` and the pictures; a JSON Schema
   check does not read the pictures or check every limit; `validate`, `preview` and `apply` need Windows.

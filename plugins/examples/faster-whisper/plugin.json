@@ -1,0 +1,11 @@
+{
+  "protocol": 0,
+  "name": "Whisper",
+  "version": "0.1.0",
+  "description": "本机 Whisper，说完后一次识别。先在 env 里填模型文件夹。",
+  "command": ["python", "main.py"],
+  "command_macos": ["python3", "main.py"],
+  "capabilities": ["voice"],
+  "voice": {"mode": "final", "max_seconds": 120, "timeout_ms": 20000, "load_timeout_ms": 60000},
+  "env": {"WHISPER_MODEL": "", "HF_HUB_OFFLINE": "1"}
+}
