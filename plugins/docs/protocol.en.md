@@ -187,7 +187,7 @@ recommendation model off too.
 |---|---|
 | `lang` | `"zh"` (Simplified and Traditional alike: write as the `context` is written) or `"en"` |
 | `context` | the text before the caret, the committed word included; line breaks are `\n`, and **there may be several lines: continue only the end of the last one**. At most N code points, N being the next-words row's Context number in Settings > Models (default 256); see 4.7. A program opened before the number was raised gives at most about 170 Chinese characters until it is restarted; may be empty |
-| `count` | how many words are shown at most (1 to 10: the candidates per page) |
+| `count` | how many words are shown at most (1 to 10: the candidates per page; 10 for advanced next words) |
 | `after` | **only when asked for the advanced model** (8.5): the text behind the caret, 128 characters at most, `""` when there is none |
 
 Answer:
